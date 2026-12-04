@@ -1,5 +1,6 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using SimpleDiscordNet.Entities;
+using SimpleDiscordNet.Models;
 using Xunit;
 
 namespace SimpleDiscordNet.Tests;
@@ -132,5 +133,13 @@ public class EntityParsingTests
     public void Options_ToString_hides_the_token()
     {
         Assert.DoesNotContain("super-secret", new DiscordBotOptions { Token = "super-secret" }.ToString());
+    }
+
+    [Fact]
+    public void Application_flags_show_which_privileged_intents_are_on()
+    {
+        ApplicationInfo app = Parse<ApplicationInfo>("""{"id":"1","flags":9207808}""");
+
+        Assert.Equal(ApplicationFlags.GatewayGuildMembersLimited | ApplicationFlags.GatewayMessageContent | ApplicationFlags.GatewayMessageContentLimited, app.Flags & ~(ApplicationFlags)(1 << 23));
     }
 }
