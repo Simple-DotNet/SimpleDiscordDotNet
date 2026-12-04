@@ -40,7 +40,7 @@ internal sealed class Shard : IDisposable
     /// Creates a new shard wrapper.
     /// Example: new Shard(0, 4, token, intents, json, logger)
     /// </summary>
-    public Shard(int shardId, int totalShards, string token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null, Func<int, CancellationToken, Task>? identifyGate = null, Uri? gatewayUri = null)
+    public Shard(int shardId, int totalShards, string token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null, Func<int, CancellationToken, Task>? identifyGate = null, Uri? gatewayUri = null, bool useProxy = true)
     {
         _shardId = shardId;
         _totalShards = totalShards;
@@ -48,7 +48,7 @@ internal sealed class Shard : IDisposable
         _intents = intents;
         _json = json;
         _logger = logger;
-        _gateway = new GatewayClient(token, intents, json, shardId, totalShards, gatewayDebugLog, gatewayUri, identifyGate);
+        _gateway = new GatewayClient(token, intents, json, shardId, totalShards, gatewayDebugLog, gatewayUri, identifyGate, useProxy);
 
         WireEvents();
     }
