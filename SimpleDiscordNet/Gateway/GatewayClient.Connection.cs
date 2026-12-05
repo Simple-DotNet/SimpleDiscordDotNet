@@ -36,6 +36,7 @@ internal sealed partial class GatewayClient
         try { old.Dispose(); } catch { /* WebSocket disposal can throw, safe to ignore */ }
 
         ClientWebSocket ws = new();
+        if (!useProxy) ws.Options.Proxy = null;
         try
         {
             ws.Options.SetRequestHeader("User-Agent", LibraryInfo.UserAgent);

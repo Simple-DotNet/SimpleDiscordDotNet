@@ -19,7 +19,8 @@ internal sealed partial class GatewayClient(
     int? totalShards = null,
     Action<string>? debugLog = null,
     Uri? gatewayUri = null,
-    Func<int, CancellationToken, Task>? identifyGate = null)
+    Func<int, CancellationToken, Task>? identifyGate = null,
+    bool useProxy = true)
     : IDisposable
 {
     private volatile ClientWebSocket _ws = new();

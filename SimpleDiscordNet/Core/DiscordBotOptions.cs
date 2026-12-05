@@ -144,6 +144,12 @@ public sealed record DiscordBotOptions
     public string? GatewayUrl { get; init; }
 
     /// <summary>
+    /// Whether REST and the gateway go through the system proxy (HttpClient.DefaultProxy). On by default.
+    /// Distributed sharding always uses the system proxy.
+    /// </summary>
+    public bool UseProxy { get; init; } = true;
+
+    /// <summary>
     /// Returns a description of these options without the bot token, so they are safe to log.
     /// </summary>
     public override string ToString()

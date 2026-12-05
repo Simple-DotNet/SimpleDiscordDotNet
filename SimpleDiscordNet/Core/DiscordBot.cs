@@ -91,7 +91,8 @@ public sealed partial class DiscordBot : IDiscordBot
         SynchronizationContext? synchronizationContext,
         bool enableGatewayDebug,
         string? apiBaseUrl,
-        string? gatewayUrl)
+        string? gatewayUrl,
+        bool useProxy)
     {
         if (apiBaseUrl is not null && !(Uri.TryCreate(apiBaseUrl, UriKind.Absolute, out Uri? api) && api.Scheme is "https" or "http"))
             throw new ArgumentException("The API base URL must be an absolute http or https URL.", nameof(apiBaseUrl));
@@ -126,7 +127,8 @@ public sealed partial class DiscordBot : IDiscordBot
             AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate,
             EnableMultipleHttp2Connections = true,
             PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
-            ConnectTimeout = TimeSpan.FromSeconds(20)
+            ConnectTimeout = TimeSpan.FromSeconds(20),
+            UseProxy = useProxy
         })
         {
             Timeout = TimeSpan.FromSeconds(30)
@@ -141,7 +143,7 @@ public sealed partial class DiscordBot : IDiscordBot
         {
             case ShardMode.SingleProcess when shardId.HasValue && totalShards.HasValue:
                 // Single process with explicit sharding
-                _shardManager = new ShardManager(token, intents, json, logger, gatewayDebugLog, gatewayUri);
+                _shardManager = new ShardManager(token, intents, json, logger, gatewayDebugLog, gatewayUri, useProxy);
                 _shardManager.ShardCreated += WireShard;
                 break;
 
@@ -159,7 +161,7 @@ public sealed partial class DiscordBot : IDiscordBot
 
             default:
                 // Default: Single gateway (no sharding)
-                _gateway = new GatewayClient(token, intents, json, debugLog: gatewayDebugLog, gatewayUri: gatewayUri);
+                _gateway = new GatewayClient(token, intents, json, debugLog: gatewayDebugLog, gatewayUri: gatewayUri, useProxy: useProxy);
                 break;
         }
 
@@ -2790,7 +2792,8 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             options.SynchronizationContext,
             options.EnableGatewayDebug,
             options.ApiBaseUrl,
-            options.GatewayUrl);
+            options.GatewayUrl,
+            options.UseProxy);
 
         bot.RegisterGeneratedProviders();
         HandlerServices.Configure(options.Services, bot);
@@ -2845,6 +2848,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         private bool _enableGatewayDebug;
         private string? _apiBaseUrl;
         private string? _gatewayUrl;
+        private bool _useProxy = true;
         private IServiceProvider? _services;
 
         /// <summary>
@@ -3058,6 +3062,16 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         }
 
         /// <summary>
+        /// Chooses whether REST and the gateway go through the system proxy (HttpClient.DefaultProxy). On by default.
+        /// Example: builder.WithProxy(false)
+        /// </summary>
+        public Builder WithProxy(bool useProxy)
+        {
+            _useProxy = useProxy;
+            return this;
+        }
+
+        /// <summary>
         /// Builds a configured <see cref="DiscordBot"/> instance.
         /// Example: var bot = builder.Build();
         /// </summary>
@@ -3068,7 +3082,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
 
             DiscordBot bot = new(_token!, _intents, _json, _logger, _timeProvider, _preloadGuilds, _preloadChannels, _preloadMembers, _autoLoadFullGuildData, _developmentMode, _developmentGuildIds,
                 _shardMode, _shardId, _totalShards, _coordinatorUrl, _workerListenUrl, _workerId, _isOriginalCoordinator, _synchronizationContext, _enableGatewayDebug,
-                _apiBaseUrl, _gatewayUrl);
+                _apiBaseUrl, _gatewayUrl, _useProxy);
 
             bot.RegisterGeneratedProviders();
             HandlerServices.Configure(_services, bot);
