@@ -10,6 +10,28 @@ public sealed record ApplicationInfo
 
     /// <summary>The team that owns the app, if any.</summary>
     public ApplicationTeam? Team { get; init; }
+
+    /// <summary>The app's public flags, such as which privileged intents the Developer Portal enables.</summary>
+    public ApplicationFlags Flags { get; init; }
+}
+
+/// <summary>Public application flags. Only the gateway intent flags are listed.</summary>
+[Flags]
+public enum ApplicationFlags
+{
+    None = 0,
+    /// <summary>Presence intent, approved for a verified bot.</summary>
+    GatewayPresence = 1 << 12,
+    /// <summary>Presence intent, turned on for a bot in fewer than 100 servers.</summary>
+    GatewayPresenceLimited = 1 << 13,
+    /// <summary>Server Members intent, approved for a verified bot.</summary>
+    GatewayGuildMembers = 1 << 14,
+    /// <summary>Server Members intent, turned on for a bot in fewer than 100 servers.</summary>
+    GatewayGuildMembersLimited = 1 << 15,
+    /// <summary>Message Content intent, approved for a verified bot.</summary>
+    GatewayMessageContent = 1 << 18,
+    /// <summary>Message Content intent, turned on for a bot in fewer than 100 servers.</summary>
+    GatewayMessageContentLimited = 1 << 19,
 }
 
 public sealed record ApplicationUser
