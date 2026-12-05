@@ -34,11 +34,24 @@ public sealed record InteractionCreateEvent
     /// <summary>The permissions the bot has where this interaction happened.</summary>
     public ulong? AppPermissions { get; init; }
     // The shard that received this interaction. Null when the bot isn't sharded.
-    public int? ShardId { get; init; }
+    internal int? ShardId { get; init; }
+
+    // Looks up the receiving shard's current information when a handler asks for it. Set by the bot.
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal Func<Sharding.ShardInfo?>? ShardLookup { get; init; }
+
+    // The receiving bot's named server and user lists, for [ServerList] and [RequireUserList]. Set by the bot.
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal Commands.NamedIdLists? ServerLists { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal Commands.NamedIdLists? UserLists { get; init; }
 }
 
 public sealed record ApplicationCommandData
 {
+    /// <summary>The command's ID on Discord, or 0 if it wasn't sent.</summary>
+    public ulong CommandId { get; init; }
     // Top-level command name
     public required string Name { get; init; }
     // When present, this is the subcommand group name under the top-level command

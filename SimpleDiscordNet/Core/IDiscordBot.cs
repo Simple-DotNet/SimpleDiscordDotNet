@@ -24,6 +24,17 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     /// </summary>
     IRateLimitMonitor RateLimitMonitor { get; }
 
+    /// <summary>
+    /// The gateway connections this process runs, with their status, latency, guilds and event rates.
+    /// An unsharded bot has one entry, shard 0 of 1. A distributed coordinator runs none itself.
+    /// </summary>
+    IReadOnlyList<Sharding.ShardInfo> Shards { get; }
+
+    /// <summary>
+    /// One shard this process runs, or null if it doesn't run that shard.
+    /// </summary>
+    Sharding.ShardInfo? GetShard(int shardId);
+
     // Lifecycle
     /// <summary>
     /// Starts the bot and begins processing events asynchronously.
@@ -156,49 +167,49 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     /// Retrieves a guild by its id.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve the guild from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<DiscordGuild?> GetGuildAsync(string guildId, CancellationToken ct = default, bool useCache = true);
+    ValueTask<DiscordGuild?> GetGuildAsync(string guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Retrieves a guild by its id.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve the guild from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<DiscordGuild?> GetGuildAsync(ulong guildId, CancellationToken ct = default, bool useCache = true);
+    ValueTask<DiscordGuild?> GetGuildAsync(ulong guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Retrieves all channels for a guild.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve channels from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(string guildId, CancellationToken ct = default, bool useCache = true);
+    ValueTask<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(string guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Retrieves all channels for a guild.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve channels from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(ulong guildId, CancellationToken ct = default, bool useCache = true);
+    ValueTask<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(ulong guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Retrieves all channels for a guild.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve channels from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(DiscordGuild guild, CancellationToken ct = default, bool useCache = true);
+    ValueTask<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(DiscordGuild guild, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Retrieves all roles for a guild.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve roles from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<IEnumerable<DiscordRole>> GetGuildRolesAsync(string guildId, CancellationToken ct = default, bool useCache = true);
+    ValueTask<IEnumerable<DiscordRole>> GetGuildRolesAsync(string guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Retrieves all roles for a guild.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve roles from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<IEnumerable<DiscordRole>> GetGuildRolesAsync(ulong guildId, CancellationToken ct = default, bool useCache = true);
+    ValueTask<IEnumerable<DiscordRole>> GetGuildRolesAsync(ulong guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Retrieves all roles for a guild.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve roles from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<IEnumerable<DiscordRole>> GetGuildRolesAsync(DiscordGuild guild, CancellationToken ct = default, bool useCache = true);
+    ValueTask<IEnumerable<DiscordRole>> GetGuildRolesAsync(DiscordGuild guild, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Lists members of a guild with pagination support.
@@ -219,25 +230,25 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     /// Gets a user by their ID.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve the user from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<DiscordUser?> GetUserAsync(string userId, CancellationToken ct = default, bool useCache = true);
+    ValueTask<DiscordUser?> GetUserAsync(string userId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Gets a user by their ID.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve the user from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<DiscordUser?> GetUserAsync(ulong userId, CancellationToken ct = default, bool useCache = true);
+    ValueTask<DiscordUser?> GetUserAsync(ulong userId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Gets a guild member by guild ID and user ID.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<DiscordMember?> GetGuildMemberAsync(string guildId, string userId, CancellationToken ct = default, bool useCache = true);
+    ValueTask<DiscordMember?> GetGuildMemberAsync(string guildId, string userId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Gets a guild member by guild ID and user ID.
     /// </summary>
     /// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true). If false, always fetches from Discord API.</param>
-    Task<DiscordMember?> GetGuildMemberAsync(ulong guildId, ulong userId, CancellationToken ct = default, bool useCache = true);
+    ValueTask<DiscordMember?> GetGuildMemberAsync(ulong guildId, ulong userId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Adds a role to a guild member.
@@ -485,7 +496,7 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     Task<IEnumerable<DiscordMember>> SearchMembersAsync(ulong guildId, string query, int limit = 100, CancellationToken ct = default);
 
     /// <summary>
-    /// Bans up to 200 users at once.
+    /// Bans many users, removing duplicates and sending batches of 200, Discord's limit per request.
     /// </summary>
     Task<BulkBanResult?> BulkBanAsync(ulong guildId, IEnumerable<ulong> userIds, int? deleteMessageSeconds = null, CancellationToken ct = default, string? reason = null);
 
@@ -540,6 +551,16 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     Task<DiscordChannel?> ModifyChannelAsync(ulong channelId, string? name = null, int? type = null, ulong? parentId = null, int? position = null, string? topic = null, bool? nsfw = null, int? bitrate = null, int? userLimit = null, int? rateLimitPerUser = null, CancellationToken ct = default);
 
     /// <summary>
+    /// Moves several channels in one request. Discord allows only one category change per request.
+    /// </summary>
+    Task ModifyChannelPositionsAsync(ulong guildId, IEnumerable<ChannelPosition> positions, CancellationToken ct = default);
+
+    /// <summary>
+    /// Moves several roles in one request and returns all of the guild's roles.
+    /// </summary>
+    Task<IReadOnlyList<DiscordRole>> ModifyRolePositionsAsync(ulong guildId, IEnumerable<RolePosition> positions, CancellationToken ct = default);
+
+    /// <summary>
     /// Deletes a channel.
     /// </summary>
     Task DeleteChannelAsync(string channelId, CancellationToken ct = default);
@@ -570,7 +591,8 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     Task<IEnumerable<DiscordMessage>> GetMessagesAsync(ulong channelId, int limit = 50, ulong? before = null, ulong? after = null, CancellationToken ct = default);
 
     /// <summary>
-    /// Bulk deletes multiple messages (2-100 messages, must be less than 14 days old).
+    /// Deletes many messages in batches of 100, removing duplicates. Messages older than 2 weeks can't be
+    /// bulk deleted: they are left alone and listed in the result.
     /// </summary>
-    Task BulkDeleteMessagesAsync(string channelId, string[] messageIds, CancellationToken ct = default);
+    Task<BulkDeleteResult> BulkDeleteMessagesAsync(string channelId, string[] messageIds, CancellationToken ct = default);
 }

@@ -87,8 +87,11 @@ internal sealed partial class GatewayClient
         {
             ClientWebSocket ws = _ws;
             if (ws.State != WebSocketState.Open) return;
-            await ws.SendAsync(buffer.WrittenMemory, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+
+            // Recorded first: the ack can be handled by the receive loop before SendAsync returns here
+            RecordHeartbeatSent();
             _awaitingHeartbeatAck = true;
+            await ws.SendAsync(buffer.WrittenMemory, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
         }
         finally { _writeLock.Release(); }
     }

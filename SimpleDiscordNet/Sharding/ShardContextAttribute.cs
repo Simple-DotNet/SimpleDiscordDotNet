@@ -1,14 +1,17 @@
 namespace SimpleDiscordNet.Sharding;
 
 /// <summary>
-/// Attribute to inject shard information into command handler parameters.
-/// The source generator automatically provides the shard handling the interaction.
+/// Fills a <see cref="ShardInfo"/>? parameter of an interaction handler (slash command, menu command, button,
+/// select menu, modal or autocomplete) with what the bot's owner shares about the receiving shard for this server.
+/// It isn't sent to Discord as an option. Nothing is shared by default, so the parameter is null, and handler code
+/// (plugins included) doesn't learn that the bot is sharded. The owner shares with bot.ShareShardData; fields
+/// not shared are null. The parameter must be nullable.
 /// Example:
 /// <code>
 /// [SlashCommand("shard", "Get shard info")]
-/// public async Task ShardAsync(InteractionContext ctx, [ShardContext] ShardInfo shard)
+/// public async Task ShardAsync(InteractionContext ctx, [ShardContext] ShardInfo? shard)
 /// {
-///     await ctx.RespondAsync($"Shard {shard.Id}: {shard.GuildCount} guilds, {shard.Latency}ms latency");
+///     await ctx.RespondAsync(shard?.Latency is int ms ? $"Latency here: {ms} ms" : "No shard data is shared here.");
 /// }
 /// </code>
 /// </summary>

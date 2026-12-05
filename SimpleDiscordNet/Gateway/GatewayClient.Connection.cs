@@ -5,12 +5,12 @@ namespace SimpleDiscordNet.Gateway;
 
 internal sealed partial class GatewayClient
 {
-    private const string GatewayQuery = "?v=10&encoding=json";
+    private const string GatewayQuery = DiscordAddresses.GatewayQuery;
 
     // Closing with 1000 or 1001 ends the session on Discord's side, so reconnects use a 4000-range code
     private const WebSocketCloseStatus ResumableCloseStatus = (WebSocketCloseStatus)4000;
 
-    private static readonly Uri DefaultGatewayUri = new("wss://gateway.discord.gg/" + GatewayQuery);
+    private static readonly Uri DefaultGatewayUri = DiscordAddresses.Default.Gateway;
     private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
 
     private readonly Uri _gatewayUri = gatewayUri ?? DefaultGatewayUri;
@@ -22,10 +22,14 @@ internal sealed partial class GatewayClient
 
     private bool CanResume =>!string.IsNullOrEmpty(_sessionId) && Interlocked.Read(ref _seq) > 0;
 
+    /// <summary>
+    /// Resumes go to Discord's resume_gateway_url, unless the developer set a gateway address (a proxy):
+    /// then every connection goes to that address, or the first reconnect would skip the proxy.
+    /// </summary>
     private Uri GetConnectUri()
     {
         string? resumeUrl = _resumeGatewayUrl;
-        return CanResume && !string.IsNullOrEmpty(resumeUrl)
+        return followResumeUrl && CanResume && !string.IsNullOrEmpty(resumeUrl)
             ? new Uri(resumeUrl.TrimEnd('/') + "/" + GatewayQuery)
             : _gatewayUri;
     }
@@ -48,7 +52,14 @@ internal sealed partial class GatewayClient
             throw;
         }
 
-        _ws = ws;
+        // Dispose may have run while connecting. The exchange is a full fence, so either Dispose sees this
+        // socket, or this sees Dispose and closes the socket itself.
+        Interlocked.Exchange(ref _ws, ws);
+        if (Volatile.Read(ref _disposed) == 1)
+        {
+            try { ws.Abort(); ws.Dispose(); } catch { /* Closing a socket nobody will use, safe to ignore */ }
+            throw new ObjectDisposedException(nameof(GatewayClient));
+        }
         _awaitingHeartbeatAck = false;
         Interlocked.Exchange(ref _missedHeartbeatAcks, 0);
         ResetSendWindow();
@@ -99,6 +110,7 @@ internal sealed partial class GatewayClient
             ct.ThrowIfCancellationRequested();
             await Task.Delay(GetBackoffDelayMs(), ct).ConfigureAwait(false);
             Interlocked.Increment(ref _reconnectAttempt);
+            RecordReconnect();
 
             try
             {

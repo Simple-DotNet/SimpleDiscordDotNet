@@ -1,153 +1,91 @@
-using System.Collections.Concurrent;
-using SimpleDiscordNet.Logging;
 using SimpleDiscordNet.Sharding.Models;
 
 namespace SimpleDiscordNet.Sharding;
 
 /// <summary>
-/// Analyzes worker metrics and performs automatic shard migration to balance load.
-/// Triggers migration when CPU usage exceeds 80% or latency exceeds 500ms.
-/// Example: var balancer = new LoadBalancer(peers, OnMigrationNeeded, logger); balancer.AnalyzeAndBalance();
+/// Finds shards to move off overloaded workers. A worker is overloaded when its CPU is above 80%, or
+/// a shard's gateway latency is above 500 ms. It only suggests moves: the coordinator changes its
+/// assignments, and a shard starts on its new worker only after the old one reports it stopped.
+/// Example: var moves = LoadBalancer.FindMoves(workers, totalShards, cooldown);
 /// </summary>
-internal sealed class LoadBalancer
+internal static class LoadBalancer
 {
-    private readonly ConcurrentDictionary<string, PeerNode> _peers;
-    private readonly Action<ShardMigrationRequest> _onMigrationNeeded;
-    private readonly NativeLogger _logger;
+    private const double HighCpuThreshold = 0.80;
+    private const double TargetCpuThreshold = 0.60;
+    private const int HighLatencyThreshold = 500; // ms
 
-    private const double HighCpuThreshold = 0.80; // 80%
-    private const int HighLatencyThreshold = 500; // 500ms
+    /// <summary>
+    /// The most shards a worker may take on as a target: an even share, rounded up, plus one.
+    /// Example: 32 shards on 2 workers gives 17.
+    /// </summary>
+    public static int MaxShardsPerWorker(int totalShards, int workers)
+        => workers <= 1 ? int.MaxValue : (totalShards + workers - 1) / workers + 1;
 
-    public LoadBalancer(ConcurrentDictionary<string, PeerNode> peers, Action<ShardMigrationRequest> onMigrationNeeded, NativeLogger logger)
+    /// <summary>
+    /// Suggests at most one move per overloaded worker. A worker a shard was moved off within
+    /// <paramref name="cooldown"/> is left alone, so one busy worker isn't emptied in a few seconds.
+    /// </summary>
+    public static List<ShardMigrationRequest> FindMoves(IReadOnlyCollection<PeerNode> workers, int totalShards, TimeSpan cooldown)
     {
-        _peers = peers;
-        _onMigrationNeeded = onMigrationNeeded;
-        _logger = logger;
+        List<ShardMigrationRequest> moves = [];
+        if (workers.Count < 2) return moves;
+
+        // One snapshot per worker, so the decision doesn't see lists change while other threads edit them
+        var load = workers.Select(w => (Worker: w, Shards: w.GetShardsSnapshot(), Metrics: w.LatestMetrics)).ToList();
+        int cap = MaxShardsPerWorker(totalShards, workers.Count);
+
+        var overloaded = load.Where(l =>
+            l.Metrics is not null
+            && l.Shards.Length > 1
+            && (l.Metrics.CpuUsage > HighCpuThreshold || l.Metrics.Shards.Any(s => s.GatewayLatency > HighLatencyThreshold))
+            && (l.Worker.SinceMovedAway is not { } since || since >= cooldown)).ToList();
+        if (overloaded.Count == 0) return moves;
+
+        var targets = load
+            .Where(l => !overloaded.Contains(l))
+            .Where(l => l.Metrics is not null && l.Metrics.CpuUsage < TargetCpuThreshold)
+            .Where(l => l.Shards.Length < cap && (l.Worker.MaxShards is not { } max || l.Shards.Length < max))
+            .OrderBy(l => l.Metrics!.CpuUsage)
+            .ToList();
+        if (targets.Count == 0) return moves;
+
+        int targetIndex = 0;
+        foreach (var source in overloaded)
+        {
+            // The assigned shard with the worst measured latency; -1 means not measured yet
+            int shardId = source.Metrics!.Shards
+                .Where(s => s.GatewayLatency >= 0 && source.Shards.Contains(s.Id))
+                .OrderByDescending(s => s.GatewayLatency)
+                .Select(s => (int?)s.Id)
+                .FirstOrDefault() ?? source.Shards[0];
+
+            var target = targets[targetIndex++ % targets.Count];
+            moves.Add(new ShardMigrationRequest(
+                ShardId: shardId,
+                FromNode: source.Worker.ProcessId,
+                ToNode: target.Worker.ProcessId,
+                Reason: $"Load balancing: {source.Worker.ProcessId} at {source.Metrics.CpuUsage:P0} CPU",
+                Timestamp: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+        }
+
+        return moves;
     }
 
     /// <summary>
-    /// Analyzes all worker metrics and triggers migrations if needed.
-    /// Example: balancer.AnalyzeAndBalance();
+    /// Gets a load distribution summary for the given workers.
+    /// Example: string summary = LoadBalancer.GetLoadSummary(workers);
     /// </summary>
-    public void AnalyzeAndBalance()
+    public static string GetLoadSummary(IEnumerable<PeerNode> workers)
     {
-        try
-        {
-            PeerNode[] workers = _peers.Values.Where(p => p.IsHealthy).ToArray();
-            if (workers.Length < 2) return; // Need at least 2 workers to balance
-
-            // Find overloaded workers
-            PeerNode[] overloaded = workers.Where(w =>
-            {
-                WorkerMetrics? metrics = w.LatestMetrics;
-                if (metrics == null) return false;
-
-                bool highCpu = metrics.CpuUsage > HighCpuThreshold;
-                bool highLatency = metrics.Shards?.Any(s => s.GatewayLatency > HighLatencyThreshold) ?? false;
-
-                return (highCpu || highLatency) && w.AssignedShards.Count > 1;
-            }).ToArray();
-
-            if (overloaded.Length == 0) return;
-
-            // Find healthy targets with capacity
-            PeerNode[] targets = workers
-                .Where(w => !overloaded.Contains(w))
-                .Where(w =>
-                {
-                    WorkerMetrics? metrics = w.LatestMetrics;
-                    if (metrics == null) return false;
-                    return metrics.CpuUsage < 0.60 && w.AssignedShards.Count < GetMaxShardsPerWorker(workers.Length);
-                })
-                .OrderBy(w => w.LatestMetrics?.CpuUsage ?? 0)
-                .ToArray();
-
-            if (targets.Length == 0)
-            {
-                _logger.Log(LogLevel.Warning, "LoadBalancer: No healthy target workers available for migration");
-                return;
-            }
-
-            // Migrate one shard from each overloaded worker
-            int targetIndex = 0;
-            foreach (PeerNode overloadedWorker in overloaded)
-            {
-                if (overloadedWorker.AssignedShards.Count == 0) continue;
-
-                // Find the shard with highest latency/load
-                WorkerMetrics? metrics = overloadedWorker.LatestMetrics;
-                int shardToMigrate;
-
-                if (metrics?.Shards is { Count: > 0 })
-                {
-                    ShardMetrics worstShard = metrics.Shards.OrderByDescending(s => s.GatewayLatency).First();
-                    shardToMigrate = worstShard.Id;
-                }
-                else
-                {
-                    // Fallback to first assigned shard
-                    shardToMigrate = overloadedWorker.AssignedShards[0];
-                }
-
-                PeerNode target = targets[targetIndex % targets.Length];
-                targetIndex++;
-
-                PeerNodeState overloadedState = overloadedWorker.ToState();
-                PeerNodeState targetState = target.ToState();
-
-                _logger.Log(LogLevel.Information, $"LoadBalancer: Migrating shard {shardToMigrate} from {overloadedState.ProcessId} (CPU: {metrics?.CpuUsage:P0}) to {targetState.ProcessId} (CPU: {target.LatestMetrics?.CpuUsage:P0})");
-
-                ShardMigrationRequest migrationRequest = new ShardMigrationRequest(
-                    ShardId: shardToMigrate,
-                    FromNode: overloadedState.ProcessId,
-                    ToNode: targetState.ProcessId,
-                    Reason: $"Load balancing - High load on source worker (CPU: {metrics?.CpuUsage:P0})",
-                    Timestamp: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-                );
-
-                _onMigrationNeeded(migrationRequest);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.Log(LogLevel.Error, $"LoadBalancer error: {ex.Message}", ex);
-        }
-    }
-
-    private static int GetMaxShardsPerWorker(int totalWorkers)
-    {
-        // Allow up to 16 shards per worker, but scale based on worker count
-        return totalWorkers switch
-        {
-            1 => int.MaxValue,
-            2 => 8,
-            <= 4 => 6,
-            <= 8 => 4,
-            _ => 2
-        };
-    }
-
-    /// <summary>
-    /// Gets a load distribution summary for all workers.
-    /// Example: var summary = balancer.GetLoadSummary();
-    /// </summary>
-    public string GetLoadSummary()
-    {
-        PeerNode[] workers = _peers.Values.Where(p => p.IsHealthy).ToArray();
-        if (workers.Length == 0) return "No healthy workers";
-
         List<string> lines = ["Load Distribution:"];
         foreach (PeerNode worker in workers.OrderBy(w => w.ProcessId))
         {
-            PeerNodeState state = worker.ToState();
             WorkerMetrics? metrics = worker.LatestMetrics;
-            double cpu = metrics?.CpuUsage ?? 0;
-            int shardCount = worker.AssignedShards.Count;
-            double avgLatency = metrics?.Shards?.Average(s => s.GatewayLatency) ?? 0;
-
-            lines.Add($"  {state.ProcessId}: {shardCount} shards, CPU: {cpu:P0}, Avg Latency: {avgLatency:F0}ms");
+            int[] measured = metrics?.Shards.Where(s => s.GatewayLatency >= 0).Select(s => s.GatewayLatency).ToArray() ?? [];
+            string latency = measured.Length == 0 ? "n/a" : $"{measured.Average():F0}ms";
+            lines.Add($"  {worker.ProcessId}: {worker.ShardCount} shards, CPU: {metrics?.CpuUsage ?? 0:P0}, Avg Latency: {latency}");
         }
 
-        return string.Join(Environment.NewLine, lines);
+        return lines.Count == 1 ? "No workers" : string.Join(Environment.NewLine, lines);
     }
 }

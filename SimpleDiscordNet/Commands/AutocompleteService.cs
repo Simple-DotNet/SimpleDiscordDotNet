@@ -4,9 +4,16 @@ using SimpleDiscordNet.Rest;
 
 namespace SimpleDiscordNet.Commands;
 
-internal sealed class AutocompleteService(NativeLogger logger)
+internal sealed class AutocompleteService(NativeLogger logger, RuntimeCommands? runtime = null)
 {
-    private readonly Dictionary<string, AutocompleteHandler> _handlers = new(StringComparer.Ordinal);
+    // Concurrent: handlers can be added while running
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, AutocompleteHandler> _handlers = new(StringComparer.Ordinal);
+
+    public void UnregisterGenerated(IGeneratedManifest manifest)
+    {
+        foreach ((string key, AutocompleteHandler handler) in manifest.AutocompleteHandlers)
+            _handlers.TryRemove(new KeyValuePair<string, AutocompleteHandler>(key, handler));
+    }
 
     public void RegisterGenerated(IGeneratedManifest manifest)
     {
@@ -44,7 +51,10 @@ internal sealed class AutocompleteService(NativeLogger logger)
                 : data.Subcommand is not null
                     ? $"{data.Name}:{data.Subcommand}:{focusedOption}"
                     : $"{data.Name}:{focusedOption}";
-        if (!_handlers.TryGetValue(key, out AutocompleteHandler? handler))
+        AutocompleteHandler? handler = null;
+        if (runtime is not null && !runtime.IsEmpty && runtime.TryGetAutocomplete(e.GuildId, key, out AutocompleteHandler mapped))
+            handler = mapped;
+        if (handler is null && !_handlers.TryGetValue(key, out handler))
         {
             logger.Log(LogLevel.Debug, $"No autocomplete handler found for '{key}'");
             await SendEmptyChoicesAsync(e, rest, ct).ConfigureAwait(false);

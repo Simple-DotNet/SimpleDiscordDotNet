@@ -1,160 +1,133 @@
-using SimpleDiscordNet.Logging;
 using SimpleDiscordNet.Sharding.Models;
 
 namespace SimpleDiscordNet.Sharding;
 
 /// <summary>
-/// Manages ordered succession list for coordinator failover.
-/// Workers are ordered by position, with position 1 being the current coordinator.
-/// Example: var manager = new SuccessionManager(logger); manager.AddWorker("worker-1", "http://...", false);
+/// The cluster's members in succession order. The original coordinator is always position 1, and the
+/// workers follow in the order they joined. Positions are renumbered on every change, so they are
+/// always 1, 2, 3 and so on with no gaps or repeats.
+/// Example: var members = new SuccessionManager(); members.SetOriginal("coordinator", url); members.AddWorker("worker-1", url);
 /// </summary>
 internal sealed class SuccessionManager
 {
-    private readonly List<SuccessionEntry> _succession = [];
+    private readonly List<SuccessionEntry> _entries = [];
     private readonly object _lock = new();
-    private readonly NativeLogger _logger;
-
-    public SuccessionManager(NativeLogger logger)
-    {
-        _logger = logger;
-    }
 
     /// <summary>
-    /// Adds a worker to the succession list.
-    /// Example: manager.AddWorker("worker-1", "http://192.168.1.100:8080", false);
+    /// Puts the original coordinator at position 1, replacing any earlier entry for it.
     /// </summary>
-    public int AddWorker(string processId, string url, bool isOriginalCoordinator)
+    public void SetOriginal(string processId, string url)
     {
         lock (_lock)
         {
-            // Remove if already exists
-            _succession.RemoveAll(e => e.ProcessId == processId);
-
-            // Add at end with next position
-            int position = _succession.Count + 1;
-            SuccessionEntry entry = new(position, processId, url, isOriginalCoordinator);
-            _succession.Add(entry);
-
-            _logger.Log(LogLevel.Information, $"Succession updated: {processId} added at position {position}");
-            return position;
+            _entries.RemoveAll(e => e.IsOriginalCoordinator || e.ProcessId == processId);
+            _entries.Insert(0, new SuccessionEntry(0, processId, url, true));
+            Renumber();
         }
     }
 
     /// <summary>
-    /// Removes a worker from the succession list and renumbers positions.
-    /// Example: manager.RemoveWorker("worker-1");
+    /// Adds a worker at the end. A worker already listed keeps its place, with its address updated.
+    /// Returns its position.
     /// </summary>
-    public void RemoveWorker(string processId)
+    public int AddWorker(string processId, string url)
     {
         lock (_lock)
         {
-            int removed = _succession.RemoveAll(e => e.ProcessId == processId);
-            if (removed > 0)
-            {
-                // Renumber positions
-                for (int i = 0; i < _succession.Count; i++)
-                {
-                    _succession[i] = _succession[i] with { Position = i + 1 };
-                }
-                _logger.Log(LogLevel.Information, $"Succession updated: {processId} removed");
-            }
+            int index = _entries.FindIndex(e => e.ProcessId == processId);
+            if (index >= 0)
+                _entries[index] = _entries[index] with { Url = url };
+            else
+                _entries.Add(new SuccessionEntry(0, processId, url, false));
+            Renumber();
+            return _entries.FindIndex(e => e.ProcessId == processId) + 1;
         }
     }
 
     /// <summary>
-    /// Gets the next coordinator in line (position 2, since position 1 is current coordinator).
-    /// Example: var nextCoordinator = manager.GetNextCoordinator();
+    /// Removes a member. True if it was listed.
     /// </summary>
-    public SuccessionEntry? GetNextCoordinator()
+    public bool Remove(string processId)
     {
         lock (_lock)
         {
-            // Position 1 is current coordinator, position 2 is next
-            return _succession.FirstOrDefault(e => e.Position == 2);
+            bool removed = _entries.RemoveAll(e => e.ProcessId == processId) > 0;
+            if (removed) Renumber();
+            return removed;
+        }
+    }
+
+    public bool Contains(string processId)
+    {
+        lock (_lock)
+        {
+            return _entries.Exists(e => e.ProcessId == processId);
         }
     }
 
     /// <summary>
-    /// Gets the position of a worker in the succession list (1-based).
-    /// Example: int pos = manager.GetPosition("worker-1"); // 1 = coordinator, 2 = next
+    /// Gets the position of a member (1-based), or -1 if it isn't listed.
     /// </summary>
     public int GetPosition(string processId)
     {
         lock (_lock)
         {
-            var entry = _succession.FirstOrDefault(e => e.ProcessId == processId);
-            return entry?.Position ?? -1;
+            int index = _entries.FindIndex(e => e.ProcessId == processId);
+            return index < 0 ? -1 : index + 1;
         }
     }
 
-    /// <summary>
-    /// Gets all succession entries in order.
-    /// Example: var entries = manager.GetAll();
-    /// </summary>
     public List<SuccessionEntry> GetAll()
     {
         lock (_lock)
         {
-            return _succession.ToList();
+            return _entries.ToList();
         }
     }
 
-    /// <summary>
-    /// Gets the total number of workers in succession.
-    /// Example: int count = manager.Count;
-    /// </summary>
     public int Count
     {
         get
         {
             lock (_lock)
             {
-                return _succession.Count;
+                return _entries.Count;
             }
         }
     }
 
     /// <summary>
-    /// Clears all succession entries.
-    /// Example: manager.Clear();
+    /// Replaces the list, in the given positions' order. Entries without an ID or address are skipped.
     /// </summary>
-    public void Clear()
+    public void LoadFrom(IEnumerable<SuccessionEntry>? entries)
     {
         lock (_lock)
         {
-            _succession.Clear();
-            _logger.Log(LogLevel.Information, "Succession cleared");
+            _entries.Clear();
+            foreach (SuccessionEntry entry in (entries ?? []).OrderBy(e => e.Position))
+            {
+                if (string.IsNullOrEmpty(entry.ProcessId) || string.IsNullOrEmpty(entry.Url)) continue;
+                if (_entries.Exists(e => e.ProcessId == entry.ProcessId)) continue;
+                _entries.Add(entry);
+            }
+
+            // The original coordinator always comes first
+            int original = _entries.FindIndex(e => e.IsOriginalCoordinator);
+            if (original > 0)
+            {
+                SuccessionEntry entry = _entries[original];
+                _entries.RemoveAt(original);
+                _entries.Insert(0, entry);
+            }
+            Renumber();
         }
     }
 
-    /// <summary>
-    /// Loads succession from a list (used during coordinator resumption).
-    /// Example: manager.LoadFrom(handoffData.SuccessionOrder);
-    /// </summary>
-    public void LoadFrom(List<SuccessionEntry> entries)
+    private void Renumber()
     {
-        lock (_lock)
+        for (int i = 0; i < _entries.Count; i++)
         {
-            _succession.Clear();
-            _succession.AddRange(entries.OrderBy(e => e.Position));
-            _logger.Log(LogLevel.Information, $"Succession loaded with {entries.Count} entries");
-        }
-    }
-
-    /// <summary>
-    /// Gets a succession update message for broadcasting to workers.
-    /// Example: var update = manager.CreateUpdate();
-    /// </summary>
-    public SuccessionUpdate CreateUpdate()
-    {
-        lock (_lock)
-        {
-            return new SuccessionUpdate(
-                Succession: GetAll(),
-                RemovedNode: null,
-                AddedNode: null,
-                Timestamp: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-            );
+            _entries[i] = _entries[i] with { Position = i + 1 };
         }
     }
 }

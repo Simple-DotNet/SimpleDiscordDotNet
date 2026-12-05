@@ -1,14 +1,15 @@
 namespace SimpleDiscordNet.Sharding;
 
 /// <summary>
-/// Provides information about a single shard connection.
-/// Accessible via [ShardContext] attribute in commands or bot.Shards property.
+/// Provides information about a single shard connection. The bot's owner gets all of it from bot.Shards and
+/// bot.GetShard. Handler code gets it only through a [ShardContext] parameter, with only what the owner shares
+/// for the server (see <see cref="ShardSharePermission"/>); everything else is null.
 /// Example:
 /// <code>
 /// [SlashCommand("info", "Get shard info")]
-/// public async Task InfoAsync(InteractionContext ctx, [ShardContext] ShardInfo shard)
+/// public async Task InfoAsync(InteractionContext ctx, [ShardContext] ShardInfo? shard)
 /// {
-///     await ctx.RespondAsync($"Shard {shard.Id}/{shard.Total} | {shard.GuildCount} guilds | {shard.Latency}ms");
+///     await ctx.RespondAsync(shard?.Id is int id ? $"Shard {id} of {shard.Total}" : "No shard data shared here.");
 /// }
 /// </code>
 /// </summary>
@@ -18,45 +19,46 @@ public sealed class ShardInfo
     /// This shard's unique ID (0-indexed).
     /// Example: In a 4-shard setup, IDs are 0, 1, 2, 3.
     /// </summary>
-    public int Id { get; init; }
+    public int? Id { get; init; }
 
     /// <summary>
     /// Total number of shards across all processes.
     /// Example: 4 (shards 0-3)
     /// </summary>
-    public int Total { get; init; }
+    public int? Total { get; init; }
 
     /// <summary>
     /// Current connection status of this shard.
     /// </summary>
-    public ShardStatus Status { get; init; }
+    public ShardStatus? Status { get; init; }
 
     /// <summary>
     /// Number of guilds (servers) this shard currently handles.
     /// </summary>
-    public int GuildCount { get; init; }
+    public int? GuildCount { get; init; }
 
     /// <summary>
-    /// Discord gateway latency in milliseconds (round-trip time for heartbeat).
-    /// Lower is better. Typical values: 30-100ms.
+    /// Discord gateway latency in milliseconds: the time between the last heartbeat and Discord's
+    /// acknowledgement. -1 until the first acknowledgement arrives. Lower is better.
     /// </summary>
-    public int Latency { get; init; }
+    public int? Latency { get; init; }
 
     /// <summary>
-    /// Read-only list of guild IDs assigned to this shard.
+    /// IDs of the guilds Discord has placed on this shard.
     /// </summary>
-    public IReadOnlyList<string> GuildIds { get; init; } = [];
+    public IReadOnlyList<ulong>? GuildIds { get; init; }
 
     /// <summary>
-    /// Current events per second being processed by this shard.
+    /// Gateway events (dispatches) this shard received per second, measured over the last second.
     /// Includes message creates, updates, reactions, etc.
     /// </summary>
-    public int EventsPerSecond { get; init; }
+    public int? EventsPerSecond { get; init; }
 
     /// <summary>
-    /// Commands per second being processed by this shard.
+    /// Interactions (slash commands, buttons, menus, modals) this shard received per second,
+    /// measured over the last second.
     /// </summary>
-    public int CommandsPerSecond { get; init; }
+    public int? CommandsPerSecond { get; init; }
 
     /// <summary>
     /// URL of the process/machine hosting this shard (distributed mode only).
@@ -64,4 +66,24 @@ public sealed class ShardInfo
     /// Example: "http://192.168.1.10:5000"
     /// </summary>
     public string? HostUrl { get; init; }
+
+    /// <summary>
+    /// A copy with only what <paramref name="permission"/> allows, or null when it allows nothing. Guild IDs and the
+    /// host address are never included.
+    /// </summary>
+    internal ShardInfo? SharedWith(ShardSharePermission permission)
+    {
+        if (permission == ShardSharePermission.None) return null;
+        bool id = permission.HasFlag(ShardSharePermission.Id), rates = permission.HasFlag(ShardSharePermission.EventRates);
+        return new ShardInfo
+        {
+            Id = id ? Id : null,
+            Total = id ? Total : null,
+            Status = permission.HasFlag(ShardSharePermission.Status) ? Status : null,
+            Latency = permission.HasFlag(ShardSharePermission.Latency) ? Latency : null,
+            GuildCount = permission.HasFlag(ShardSharePermission.GuildCount) ? GuildCount : null,
+            EventsPerSecond = rates ? EventsPerSecond : null,
+            CommandsPerSecond = rates ? CommandsPerSecond : null,
+        };
+    }
 }

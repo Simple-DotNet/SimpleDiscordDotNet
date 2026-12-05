@@ -125,6 +125,37 @@ public static class CommandChecks
         };
     }
 
+    /// <summary>Passes in a server that is in one of the named server lists; refuses everywhere else, DMs included.</summary>
+    public static CommandCheck InServerList(string[] lists, string? message = null)
+    {
+        return (ctx, _) =>
+        {
+            ulong guildId = ctx.GuildId is not null && ulong.TryParse(ctx.GuildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong g) ? g : 0;
+            bool allowed = guildId != 0 && ctx.ServerLists?.ContainsAny(lists, guildId) == true;
+            return ValueTask.FromResult(allowed ? null : message ?? "❌ This isn't available in this server.");
+        };
+    }
+
+    /// <summary>Passes only for these users.</summary>
+    public static CommandCheck RequireUserId(ulong[] users, string? message = null)
+    {
+        return (ctx, _) =>
+        {
+            bool allowed = ctx.User is { } user && Array.IndexOf(users, user.Id) >= 0;
+            return ValueTask.FromResult(allowed ? null : message ?? "❌ You can't use this.");
+        };
+    }
+
+    /// <summary>Passes only for users in one of the named user lists.</summary>
+    public static CommandCheck RequireUserList(string[] lists, string? message = null)
+    {
+        return (ctx, _) =>
+        {
+            bool allowed = ctx.User is { } user && ctx.UserLists?.ContainsAny(lists, user.Id) == true;
+            return ValueTask.FromResult(allowed ? null : message ?? "❌ You can't use this.");
+        };
+    }
+
     public static CommandCheck RequireOwner(string? message = null)
     {
         return async (ctx, ct) =>

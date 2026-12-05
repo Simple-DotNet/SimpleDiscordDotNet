@@ -29,7 +29,7 @@ internal sealed class RateLimitBucket
         _time = time;
     }
 
-    public async Task<IDisposable> AcquireAsync(CancellationToken ct)
+    public async ValueTask<IDisposable> AcquireAsync(CancellationToken ct)
     {
         while (true)
         {

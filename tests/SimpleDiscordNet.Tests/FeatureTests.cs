@@ -464,11 +464,10 @@ public class BotEndpointTests
     }
 
     [Fact]
-    public async Task Bulk_ban_rejects_too_many_users()
+    public async Task Bulk_ban_rejects_an_empty_list()
     {
         using BotFixture fixture = new();
 
-        await Assert.ThrowsAsync<ArgumentException>(() => fixture.Bot.BulkBanAsync(5UL, Enumerable.Range(1, 201).Select(i => (ulong)i)));
         await Assert.ThrowsAsync<ArgumentException>(() => fixture.Bot.BulkBanAsync(5UL, []));
     }
 

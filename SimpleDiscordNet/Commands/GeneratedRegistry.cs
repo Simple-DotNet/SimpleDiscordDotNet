@@ -58,5 +58,22 @@ public static class GeneratedRegistry
         {
             ProvidersList.Add(provider);
         }
+        // Code loaded while the app runs (a plugin, for example) reaches bots that are already built
+        ProviderAdded?.Invoke(provider);
+    }
+
+    /// <summary>Raised when attribute code registers after start. Bots subscribe to pick up its commands.</summary>
+    internal static event Action<IGeneratedManifestProvider>? ProviderAdded;
+
+    /// <summary>Drops one provider.</summary>
+    internal static void Unregister(IGeneratedManifestProvider provider)
+    {
+        lock (Gate) ProvidersList.Remove(provider);
+    }
+
+    /// <summary>Drops an assembly's providers, so an unloaded plugin isn't kept alive by them.</summary>
+    internal static void Forget(System.Reflection.Assembly assembly)
+    {
+        lock (Gate) ProvidersList.RemoveAll(p => p.GetType().Assembly == assembly);
     }
 }

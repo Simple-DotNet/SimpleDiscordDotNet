@@ -36,6 +36,13 @@ public sealed class GeneratedTestCommands
         return Task.CompletedTask;
     }
 
+    [SlashCommand("shardinfo", "shard context")]
+    public Task ShardInfoAsync(InteractionContext ctx, string note, [SimpleDiscordNet.Sharding.ShardContext] SimpleDiscordNet.Sharding.ShardInfo? shard, [SimpleDiscordNet.Sharding.ShardContext] SimpleDiscordNet.Sharding.ShardInfo? maybe)
+    {
+        Captured = [note, shard, maybe];
+        return Task.CompletedTask;
+    }
+
     [UserContextMenu("Inspect")]
     public Task InspectAsync(InteractionContext ctx)
     {
@@ -52,6 +59,38 @@ public class GeneratedCommandTests
 
     private static InteractionContext Context(ApplicationCommandData data)
         => new(null!, new InteractionCreateEvent { Id = "1", Token = "t", ApplicationId = "2", Type = InteractionType.ApplicationCommand, Data = data });
+
+    [Fact]
+    public void Shard_context_parameters_are_not_discord_options()
+    {
+        Assert.Equal(["note"], Manifest.Definitions.Single(d => d.name == "shardinfo").options!.Select(o => o.name));
+    }
+
+    [Fact]
+    public async Task Shard_context_parameters_receive_the_receiving_shard()
+    {
+        SimpleDiscordNet.Sharding.ShardInfo info = new() { Id = 3, Total = 4 };
+        InteractionCreateEvent evt = new()
+        {
+            Id = "1", Token = "t", ApplicationId = "2", Type = InteractionType.ApplicationCommand,
+            Data = new ApplicationCommandData { Name = "shardinfo", Options = [new InteractionOption { Name = "note", String = "hi" }] },
+            ShardLookup = () => info
+        };
+
+        await Manifest.Ungrouped["shardinfo"].Invoke(new InteractionContext(null!, evt), CancellationToken.None);
+
+        Assert.Equal(new object?[] { "hi", info, info }, GeneratedTestCommands.Captured);
+    }
+
+    [Fact]
+    public async Task A_shard_context_without_shared_data_gets_null()
+    {
+        ApplicationCommandData data = new() { Name = "shardinfo", Options = [new InteractionOption { Name = "note", String = "hi" }] };
+
+        await Manifest.Ungrouped["shardinfo"].Invoke(Context(data), CancellationToken.None);
+
+        Assert.Equal(new object?[] { "hi", null, null }, GeneratedTestCommands.Captured);
+    }
 
     private static int OptionType(string command, string option)
         => Manifest.Definitions.Single(d => d.name == command).options!.Single(o => o.name == option).type;

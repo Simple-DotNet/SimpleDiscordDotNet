@@ -48,8 +48,30 @@ public sealed class ApplicationCommandDefinition
     public Dictionary<string, string>? description_localizations { get; set; }
 
     /// <summary>
-    /// Returns a copy for guild registration. Install and usage contexts only apply to global commands.
+    /// True if the command is registered globally whatever the bot's startup setting ([Global] or [UserInstallable]).
+    /// Not sent to Discord.
     /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Global { get; set; }
+
+    /// <summary>
+    /// Named server lists (bot.AddToServerList) the command is limited to: it is registered only in the servers in
+    /// them. Null for no limit. Not sent to Discord.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string[]? ServerLists { get; set; }
+
+    /// <summary>True if the command is limited to named server lists.</summary>
+    internal bool IsLimited => ServerLists is { Length: > 0 };
+
+    /// <summary>
+    /// True if the command belongs in this server: it has no limit, or the server is in one of its named lists.
+    /// A command limited only to lists that hold no servers belongs nowhere.
+    /// </summary>
+    internal bool IsFor(ulong guildId, Commands.NamedIdLists? lists)
+        => !IsLimited || (lists is not null && lists.ContainsAny(ServerLists!, guildId));
+
+    /// <summary>Returns a copy for server registration. Install and usage contexts only apply to global commands.</summary>
     internal ApplicationCommandDefinition ForGuild()
     {
         ApplicationCommandDefinition copy = (ApplicationCommandDefinition)MemberwiseClone();

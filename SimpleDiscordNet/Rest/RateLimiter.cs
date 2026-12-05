@@ -13,36 +13,51 @@ internal sealed class RateLimiter : IRateLimitMonitor, IDisposable
     private readonly ConcurrentDictionary<string, RateLimitBucket> _buckets = new();
     private readonly ConcurrentDictionary<string, string> _routeToBucket = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastAccess = new();
-    private readonly SemaphoreSlim _globalLimiter;
     private readonly Timer _globalResetTimer;
+    private readonly Timer _dispatchTimer;
     private readonly Timer _cleanupTimer;
 
-    private const int GlobalLimit = 50;
+    private const int GlobalLimit = DiscordLimits.GlobalRequestsPerSecond;
     private int _globalRemaining = GlobalLimit;
     private DateTimeOffset _globalResetAt;
     private readonly object _globalLock = new();
+
+    // Fair share of the global limit. Calls that find no slot wait here, one queue per server for each priority;
+    // when slots free up they go out highest priority first, and the servers within a priority take turns.
+    private readonly Dictionary<ulong, Queue<GlobalWaiter>>[] _waiting = [new(), new(), new()];
+    private readonly Queue<ulong>[] _turns = [new(), new(), new()];
+    private int _waiterCount;
+    private int _effectiveLimit = GlobalLimit;
 
     private static readonly TimeSpan BucketEvictionAge = TimeSpan.FromMinutes(10);
 
     public RateLimiter(TimeProvider? timeProvider = null)
     {
         _time = timeProvider ?? TimeProvider.System;
-        _globalLimiter = new SemaphoreSlim(1, 1);
         _globalResetAt = _time.GetUtcNow().AddSeconds(1);
 
         _globalResetTimer = new Timer(_ => ResetGlobalLimit(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+        _dispatchTimer = new Timer(_ => DispatchWaiting(), null, Timeout.Infinite, Timeout.Infinite);
         _cleanupTimer = new Timer(_ => CleanupUnusedBuckets(), null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
     }
 
     /// <summary>
     /// Acquire a slot for making a request to the specified route.
     /// This will queue the request if necessary and return when it's safe to proceed.
+    /// A ValueTask, because it usually finishes at once: then no task object is created for each request.
     /// </summary>
-    public async Task<RateLimitHandle> AcquireAsync(HttpMethod method, string route, CancellationToken ct)
+    public ValueTask<RateLimitHandle> AcquireAsync(HttpMethod method, string route, CancellationToken ct)
+        => AcquireAsync(method, route, RestTicket.ForRoute(route), ct);
+
+    /// <summary>
+    /// Like <see cref="AcquireAsync(HttpMethod, string, CancellationToken)"/>, with the server and priority the
+    /// fair share uses when the global limit is reached.
+    /// </summary>
+    public async ValueTask<RateLimitHandle> AcquireAsync(HttpMethod method, string route, RestTicket ticket, CancellationToken ct)
     {
         if (!RestRoute.IsGlobalLimitExempt(route))
         {
-            await WaitForGlobalLimitAsync(route, ct).ConfigureAwait(false);
+            await WaitForGlobalLimitAsync(route, ticket, ct).ConfigureAwait(false);
         }
 
         RateLimitBucket bucket = GetBucket(method, route, responseBucketId: null);
@@ -130,57 +145,117 @@ internal sealed class RateLimiter : IRateLimitMonitor, IDisposable
     /// <inheritdoc />
     public long GetTotalPreEmptiveWaits() => GetAllBuckets().Sum(static b => b.TotalWaits);
 
-    private async Task WaitForGlobalLimitAsync(string route, CancellationToken ct)
+    /// <summary>
+    /// The global limit in use: Discord's 50 a second, lowered while too many calls are refused (see SetGlobalLimitScale).
+    /// </summary>
+    internal int EffectiveGlobalLimit => Volatile.Read(ref _effectiveLimit);
+
+    /// <summary>
+    /// Lowers the global limit to a share of Discord's, for example 0.5 for 25 a second, to slow every call down.
+    /// 1 puts it back. Used when many calls are refused, before Discord blocks the IP address.
+    /// </summary>
+    internal void SetGlobalLimitScale(double scale)
     {
-        while (true)
+        int limit = Math.Clamp((int)Math.Round(GlobalLimit * scale), 1, GlobalLimit);
+        lock (_globalLock)
         {
-            await _globalLimiter.WaitAsync(ct).ConfigureAwait(false);
-            TimeSpan waitTime = TimeSpan.Zero;
-            bool shouldWait = false;
-            try
+            _effectiveLimit = limit;
+            _globalRemaining = Math.Min(_globalRemaining, limit);
+        }
+    }
+
+    /// <summary>For tests: told each time a waiting call gets a global slot, in the order they are handed out.</summary>
+    internal Action<RestTicket>? Granted { get; set; }
+
+    /// <summary>Calls waiting for a global slot.</summary>
+    internal int GlobalWaiting => Volatile.Read(ref _waiterCount);
+
+    // A ValueTask that finishes at once while there are free slots and nobody is waiting
+    private ValueTask WaitForGlobalLimitAsync(string route, RestTicket ticket, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_globalLock)
+        {
+            DateTimeOffset now = _time.GetUtcNow();
+            RefillLocked(now);
+            if (_waiterCount == 0 && _globalRemaining > 0)
             {
-                lock (_globalLock)
+                _globalRemaining--;
+                return ValueTask.CompletedTask;
+            }
+
+            RateLimitEventManager.RaisePreEmptiveWait(new RateLimitPreEmptiveWaitEvent
+            {
+                BucketId = "global",
+                Route = route,
+                Remaining = _globalRemaining,
+                Limit = _effectiveLimit,
+                ResetAt = _globalResetAt,
+                WaitDuration = _globalResetAt > now ? _globalResetAt - now : TimeSpan.Zero,
+                IsGlobal = true,
+                Timestamp = now
+            });
+
+            GlobalWaiter waiter = new(ticket, ct);
+            int priority = (int)ticket.Priority;
+            if (!_waiting[priority].TryGetValue(ticket.GuildId, out Queue<GlobalWaiter>? queue))
+            {
+                queue = new Queue<GlobalWaiter>();
+                _waiting[priority][ticket.GuildId] = queue;
+                _turns[priority].Enqueue(ticket.GuildId);
+            }
+            queue.Enqueue(waiter);
+            _waiterCount++;
+            ArmDispatchLocked(now);
+            return new ValueTask(waiter.Task);
+        }
+    }
+
+    private void RefillLocked(DateTimeOffset now)
+    {
+        if (now >= _globalResetAt)
+        {
+            _globalRemaining = _effectiveLimit;
+            _globalResetAt = now.AddSeconds(1);
+        }
+    }
+
+    private void ArmDispatchLocked(DateTimeOffset now)
+    {
+        TimeSpan due = _globalRemaining > 0 ? TimeSpan.Zero : _globalResetAt - now;
+        _dispatchTimer.Change(due < TimeSpan.FromMilliseconds(1) ? TimeSpan.FromMilliseconds(1) : due, Timeout.InfiniteTimeSpan);
+    }
+
+    /// <summary>Hands free slots to waiting calls: highest priority first, servers taking turns within a priority.</summary>
+    private void DispatchWaiting()
+    {
+        lock (_globalLock)
+        {
+            if (_waiterCount == 0) return;
+            DateTimeOffset now = _time.GetUtcNow();
+            RefillLocked(now);
+
+            for (int priority = 0; priority < _turns.Length && _globalRemaining > 0; priority++)
+            {
+                Queue<ulong> turns = _turns[priority];
+                while (_globalRemaining > 0 && turns.TryDequeue(out ulong guildId))
                 {
-                    DateTimeOffset now = _time.GetUtcNow();
-                    if (now >= _globalResetAt)
-                    {
-                        _globalRemaining = GlobalLimit;
-                        _globalResetAt = now.AddSeconds(1);
-                    }
+                    Queue<GlobalWaiter> queue = _waiting[priority][guildId];
+                    GlobalWaiter waiter = queue.Dequeue();
+                    _waiterCount--;
+                    if (queue.Count > 0) turns.Enqueue(guildId);
+                    else _waiting[priority].Remove(guildId);
 
-                    if (_globalRemaining <= 0 && _globalResetAt > now)
-                    {
-                        waitTime = _globalResetAt - now;
-                        shouldWait = true;
-
-                        RateLimitEventManager.RaisePreEmptiveWait(new RateLimitPreEmptiveWaitEvent
-                        {
-                            BucketId = "global",
-                            Route = route,
-                            Remaining = _globalRemaining,
-                            Limit = GlobalLimit,
-                            ResetAt = _globalResetAt,
-                            WaitDuration = waitTime,
-                            IsGlobal = true,
-                            Timestamp = now
-                        });
-                    }
-                    else if (_globalRemaining > 0)
+                    // A cancelled call gives its slot to the next one
+                    if (waiter.TryGrant())
                     {
                         _globalRemaining--;
-                        return;
+                        Granted?.Invoke(waiter.Ticket);
                     }
                 }
             }
-            finally
-            {
-                _globalLimiter.Release();
-            }
 
-            if (shouldWait)
-            {
-                await Task.Delay(waitTime, ct).ConfigureAwait(false);
-            }
+            if (_waiterCount > 0) ArmDispatchLocked(now);
         }
     }
 
@@ -190,9 +265,36 @@ internal sealed class RateLimiter : IRateLimitMonitor, IDisposable
         {
             DateTimeOffset now = _time.GetUtcNow();
             if (now < _globalResetAt) return;
-            _globalRemaining = GlobalLimit;
+            _globalRemaining = _effectiveLimit;
             _globalResetAt = now.AddSeconds(1);
         }
+        DispatchWaiting();
+    }
+
+    /// <summary>A call waiting for a global slot. Cancelling it ends the wait at once.</summary>
+    private sealed class GlobalWaiter
+    {
+        private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly CancellationTokenRegistration _registration;
+
+        public GlobalWaiter(RestTicket ticket, CancellationToken ct)
+        {
+            Ticket = ticket;
+            if (ct.CanBeCanceled)
+                _registration = ct.Register(static state => ((GlobalWaiter)state!).Cancel(), this);
+        }
+
+        public RestTicket Ticket { get; }
+
+        public Task Task => _done.Task;
+
+        public bool TryGrant()
+        {
+            _registration.Dispose();
+            return _done.TrySetResult();
+        }
+
+        private void Cancel() => _done.TrySetCanceled();
     }
 
     private void CleanupUnusedBuckets()
@@ -216,7 +318,7 @@ internal sealed class RateLimiter : IRateLimitMonitor, IDisposable
     {
         _cleanupTimer.Dispose();
         _globalResetTimer.Dispose();
-        _globalLimiter.Dispose();
+        _dispatchTimer.Dispose();
     }
 }
 

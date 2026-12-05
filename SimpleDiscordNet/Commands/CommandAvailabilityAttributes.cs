@@ -1,18 +1,19 @@
 namespace SimpleDiscordNet.Commands;
 
 /// <summary>
-/// Limits a command to servers, so it can't be used in DMs. Applies to global commands.
-/// Use on a method, or on a command group class.
+/// Registers a command (or every command in a class) as a Discord global command, whatever the bot's startup setting
+/// (builder.WithCommandRegistration). Global commands work in every server the bot is in; Discord can take up to an
+/// hour to show a change. Commands can't be used in DMs unless <see cref="AllowDMs"/> is set; DMs only work for global
+/// commands. A command limited by [ServerList] can't also be global. A bot for one server (ForServer) and a client of
+/// a host register everything in their own server, so this has no effect there.
+/// Example: [Global] or [Global(AllowDMs = true)]
 /// </summary>
 [AttributeUsage(AttributeTargets.Method | AttributeTargets.Class, AllowMultiple = false)]
-public sealed class GuildOnlyAttribute : Attribute;
-
-/// <summary>
-/// Lets a command be used in servers and in DMs with the bot. Applies to global commands.
-/// Use on a method, or on a command group class.
-/// </summary>
-[AttributeUsage(AttributeTargets.Method | AttributeTargets.Class, AllowMultiple = false)]
-public sealed class AllowInDMsAttribute : Attribute;
+public sealed class GlobalAttribute : Attribute
+{
+    /// <summary>Lets the command be used in DMs with the bot as well as in servers. Off by default.</summary>
+    public bool AllowDMs { get; set; }
+}
 
 /// <summary>
 /// Lets people install the command to their own account and use it anywhere, including servers

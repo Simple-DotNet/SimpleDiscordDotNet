@@ -5,6 +5,7 @@ using SimpleDiscordNet.Gateway;
 using SimpleDiscordNet.Logging;
 using SimpleDiscordNet.Models.Requests;
 using SimpleDiscordNet.Primitives;
+using SimpleDiscordNet.Rest;
 using SimpleDiscordNet.Sharding;
 
 namespace SimpleDiscordNet;
@@ -15,6 +16,10 @@ public sealed partial class DiscordBot
     private const int PrivateThreadType = 12;
     private const int ForwardReferenceType = 1;
     private const int MaxBulkBanUsers = 200;
+    private const int MaxBulkDeleteMessages = 100;
+    private const int MaxBanDeleteMessageSeconds = 604800; // 7 days
+    private const long DiscordEpochMs = 1420070400000; // 2015-01-01T00:00:00Z
+    private static readonly TimeSpan MaxBulkDeleteAge = TimeSpan.FromDays(14);
     private const int SearchIndexRetries = 3;
 
     private string? _applicationId;
@@ -256,7 +261,11 @@ public sealed partial class DiscordBot
         => SearchMembersAsync(ToId(guildId), query, limit, ct);
 
     /// <summary>
-    /// Bans up to 200 users at once. Requires the Ban Members and Manage Guild permissions.
+    /// Bans many users with as few requests as possible. Requires the Ban Members and Manage Guild permissions.
+    /// Duplicate IDs are removed, and more than 200 users, Discord's limit per request, are sent in batches of 200
+    /// whose results are combined. Batches are sent in order, and an error stops the rest: if earlier batches
+    /// already banned users, a <see cref="BulkOperationException{TResult}"/> says who was banned and who wasn't tried.
+    /// A batch Discord answers with no result counts as failed.
     /// Example: var result = await bot.BulkBanAsync(guildId, userIds, reason: "Raid");
     /// </summary>
     /// <param name="guildId">The guild</param>
@@ -264,14 +273,54 @@ public sealed partial class DiscordBot
     /// <param name="deleteMessageSeconds">How many seconds of their recent messages to delete, up to 604800 (7 days)</param>
     /// <param name="ct">Cancellation token</param>
     /// <param name="reason">Reason shown in the audit log</param>
-    public Task<BulkBanResult?> BulkBanAsync(string guildId, IEnumerable<ulong> userIds, int? deleteMessageSeconds = null, CancellationToken ct = default, string? reason = null)
+    public async Task<BulkBanResult?> BulkBanAsync(string guildId, IEnumerable<ulong> userIds, int? deleteMessageSeconds = null, CancellationToken ct = default, string? reason = null)
     {
-        string[] ids = userIds.Select(ToId).ToArray();
-        if (ids.Length is 0 or > MaxBulkBanUsers)
-            throw new ArgumentException($"Provide between 1 and {MaxBulkBanUsers} user IDs.", nameof(userIds));
+        ArgumentNullException.ThrowIfNull(userIds);
+        // Bulk work waits behind calls people are waiting for
+        using IDisposable priority = Traffic.UsePriority(RestPriority.Low);
+        ulong[] ids = userIds.Distinct().ToArray();
+        if (ids.Length == 0)
+            throw new ArgumentException("Provide at least one user ID.", nameof(userIds));
+        if (deleteMessageSeconds is < 0 or > MaxBanDeleteMessageSeconds)
+            throw new ArgumentOutOfRangeException(nameof(deleteMessageSeconds), $"Must be between 0 and {MaxBanDeleteMessageSeconds} (7 days).");
 
-        BulkBanRequest request = new() { user_ids = ids, delete_message_seconds = deleteMessageSeconds };
-        return _rest.PostAsync<BulkBanResult>($"/guilds/{guildId}/bulk-ban", request, ct, reason);
+        if (ids.Length <= MaxBulkBanUsers)
+            return await PostBulkBanAsync(ids).ConfigureAwait(false);
+
+        List<ulong> banned = [];
+        List<ulong> failed = [];
+        int sent = 0;
+        foreach (ulong[] batch in ids.Chunk(MaxBulkBanUsers))
+        {
+            BulkBanResult? result;
+            try
+            {
+                result = await PostBulkBanAsync(batch).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (sent > 0)
+            {
+                throw new BulkOperationException<BulkBanResult>(
+                    $"Bulk ban stopped after {sent} of {ids.Length} users: {ex.Message}",
+                    new BulkBanResult { Banned_Users = banned.ToArray(), Failed_Users = failed.ToArray() },
+                    ids[sent..], ex);
+            }
+            sent += batch.Length;
+
+            if (result is null)
+            {
+                failed.AddRange(batch);
+                continue;
+            }
+            banned.AddRange(result.Banned_Users);
+            failed.AddRange(result.Failed_Users);
+        }
+        return new BulkBanResult { Banned_Users = banned.ToArray(), Failed_Users = failed.ToArray() };
+
+        Task<BulkBanResult?> PostBulkBanAsync(ulong[] batch)
+        {
+            BulkBanRequest request = new() { user_ids = batch.Select(ToId).ToArray(), delete_message_seconds = deleteMessageSeconds };
+            return _rest.PostAsync<BulkBanResult>($"/guilds/{guildId}/bulk-ban", request, ct, reason);
+        }
     }
 
     /// <inheritdoc cref="BulkBanAsync(string, IEnumerable{ulong}, int?, CancellationToken, string?)"/>
@@ -379,6 +428,7 @@ public sealed partial class DiscordBot
         TrackBackgroundTask(async () =>
         {
             await Task.Delay(e.RetryAfter, _cts.Token).ConfigureAwait(false);
+            _stats.OnGatewaySend(guildId);
             await gateway.RequestGuildMembersAsync(ToId(guildId), _cts.Token).ConfigureAwait(false);
         }, "member request retry");
     }

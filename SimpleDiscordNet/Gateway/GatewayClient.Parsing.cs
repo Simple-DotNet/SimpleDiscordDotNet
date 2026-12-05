@@ -207,6 +207,7 @@ internal sealed partial class GatewayClient
 
         return new ApplicationCommandData
         {
+            CommandId = Serialization.JsonIds.Read(data, "id"u8),
             Name = name,
             SubcommandGroup = subcommandGroup,
             Subcommand = subcommand,

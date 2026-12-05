@@ -45,6 +45,10 @@ public sealed class DiscordChannel
     [JsonInclude]
     public int? Flags { get; internal set; }
 
+    /// <summary>Slow mode: seconds a member must wait between messages. 0 or null means off.</summary>
+    [JsonInclude]
+    public int? Rate_Limit_Per_User { get; internal set; }
+
     /// <summary>The user who created this thread. Null for other channels.</summary>
     [JsonInclude]
     public ulong? Owner_Id { get; internal set; }
@@ -329,11 +333,12 @@ public sealed class DiscordChannel
         => Context.DiscordContext.Operations.GetMessagesAsync(Id.ToString(CultureInfo.InvariantCulture), limit, before, after, ct);
 
     /// <summary>
-    /// Bulk deletes the most recent messages in this channel (2-100 messages, must be less than 14 days old).
+    /// Bulk deletes the most recent messages in this channel (2-100). Messages older than 2 weeks
+    /// can't be bulk deleted: they are left alone and listed in the result's TooOld.
     /// Example: await channel.BulkDeleteMessagesAsync(50);
     /// </summary>
     /// <param name="count">Number of recent messages to delete (2-100)</param>
-    public async Task BulkDeleteMessagesAsync(int count, CancellationToken ct = default)
+    public async Task<BulkDeleteResult> BulkDeleteMessagesAsync(int count, CancellationToken ct = default)
     {
         if (count < 2 || count > 100)
             throw new ArgumentOutOfRangeException(nameof(count), "Count must be between 2 and 100");
@@ -342,9 +347,9 @@ public sealed class DiscordChannel
         var messageIds = messages.Select(static m => m.Id.ToString(CultureInfo.InvariantCulture)).ToArray();
 
         if (messageIds.Length == 0)
-            return;
+            return new BulkDeleteResult();
 
-        await Context.DiscordContext.Operations.BulkDeleteMessagesAsync(Id.ToString(CultureInfo.InvariantCulture), messageIds, ct);
+        return await Context.DiscordContext.Operations.BulkDeleteMessagesAsync(Id.ToString(CultureInfo.InvariantCulture), messageIds, ct);
     }
 }
 

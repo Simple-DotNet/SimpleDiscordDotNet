@@ -262,7 +262,7 @@ public sealed class DiscordGuild
         => Context.DiscordContext.Operations.SearchMessagesAsync(Id, content, limit, ct);
 
     /// <summary>
-    /// Bans up to 200 users at once. Requires the Ban Members and Manage Guild permissions.
+    /// Bans many users with as few requests as possible, in batches of 200. Requires the Ban Members and Manage Guild permissions.
     /// Example: var result = await guild.BulkBanAsync(userIds, reason: "Raid");
     /// </summary>
     /// <param name="userIds">Users to ban</param>

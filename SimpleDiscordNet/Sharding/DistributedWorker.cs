@@ -1,5 +1,5 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
 using System.Text.Json;
 using SimpleDiscordNet.Logging;
 using SimpleDiscordNet.Sharding.Models;
@@ -7,30 +7,53 @@ using SimpleDiscordNet.Sharding.Models;
 namespace SimpleDiscordNet.Sharding;
 
 /// <summary>
-/// Worker node that connects to a coordinator, receives shard assignments, and reports metrics.
-/// Handles shard lifecycle, coordinator failover, and automatic re-registration.
-/// Example: var worker = new DistributedWorker(token, intents, json, processId, workerUrl, coordinatorUrl, logger);
+/// A worker in a distributed cluster. It runs the shards its coordinator gives it, and never runs a
+/// shard without a current lease.
+///
+/// Every few seconds it sends the coordinator a heartbeat listing the shards it runs. The reply says which
+/// shards to run and renews the lease. Without an accepted heartbeat for <see cref="ClusterTimings.Lease"/>
+/// it stops all its shards, because the coordinator may already be giving them to someone else.
+/// After <see cref="ClusterTimings.SearchAfter"/> without one it looks for the current coordinator among
+/// the cluster's members. If there is none, and it is the first reachable worker in succession order and can
+/// reach more than half of the members, it starts a temporary coordinator itself.
+/// Example: var worker = new DistributedWorker(token, intents, json, logger, processId, workerUrl, coordinatorUrl);
 /// </summary>
 internal sealed class DistributedWorker : IDisposable
 {
-    private readonly string _token;
-    private readonly DiscordIntents _intents;
-    private readonly JsonSerializerOptions _json;
     private readonly string _processId;
     private readonly string _workerUrl;
+    private readonly string _originalUrl;
     private readonly NativeLogger _logger;
     private readonly ShardHttpClient _client;
     private readonly ShardHttpServer _server;
-    private readonly ShardManager _shardManager;
-    private readonly Timer _metricsTimer;
-    private readonly ConcurrentDictionary<string, PeerNode> _knownPeers = new();
-    private readonly SuccessionManager _succession;
+    private readonly IShardHost _host;
+    private readonly bool _ownsHost;
+    private readonly ClusterTimings _timings;
+    private readonly SuccessionManager _members = new();
+    private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _shardLock = new(1, 1); // one change to the running shards at a time
+    private CancellationTokenSource _startCts = new(); // cancels shards still starting; guarded by _shardLock
+    private readonly SemaphoreSlim _coordinatorLock = new(1, 1);
+
     private volatile string _coordinatorUrl;
-    private volatile bool _disposed;
+    private long _term;
     private volatile int _totalShards;
+    private volatile int _maxConcurrency = 1;
+    private long _lastAccepted; // when the last accepted heartbeat was sent; 0 before the first
+    private long _lastSearch;
+    private bool _reportedOutage;
+    private bool _reportedNoTakeover;
+    private volatile ShardCoordinator? _hosted;
+    private Task? _heartbeatLoop;
+    private Task? _leaseLoop;
+    private int _started;
+    private int _stopped;
+
+    private long _lastCpuTime;
+    private long _lastWallTime;
 
     public DistributedWorker(
-        string token,
+        ProtectedToken token,
         DiscordIntents intents,
         JsonSerializerOptions json,
         NativeLogger logger,
@@ -38,368 +61,540 @@ internal sealed class DistributedWorker : IDisposable
         string workerUrl,
         string coordinatorUrl,
         Action<string>? gatewayDebugLog = null)
+        : this(ClusterAuth.DeriveSecret(token.Reveal()), logger, processId, workerUrl, coordinatorUrl,
+               new ShardManager(token, intents, json, logger, gatewayDebugLog), ownsHost: true, ClusterTimings.Default)
     {
-        _token = token;
-        _intents = intents;
-        _json = json;
-        _logger = logger;
+    }
+
+    internal DistributedWorker(string clusterSecret, NativeLogger logger, string processId, string workerUrl, string coordinatorUrl,
+        IShardHost host, bool ownsHost, ClusterTimings timings)
+    {
+        timings.Validate();
         _processId = processId;
         _workerUrl = ShardUrl.ToAdvertised(workerUrl);
-        _coordinatorUrl = ShardUrl.Normalize(coordinatorUrl);
-        string clusterSecret = ClusterAuth.DeriveSecret(token);
+        _originalUrl = ShardUrl.Normalize(coordinatorUrl);
+        _coordinatorUrl = _originalUrl;
+        _logger = logger;
         _client = new ShardHttpClient(clusterSecret);
         _server = new ShardHttpServer(workerUrl, clusterSecret, logger);
-        _shardManager = new ShardManager(token, intents, json, logger, gatewayDebugLog);
-        _succession = new SuccessionManager(logger);
-        _metricsTimer = new Timer(SendMetrics, null, Timeout.Infinite, Timeout.Infinite);
-
-        SetupEndpoints();
+        _host = host;
+        _ownsHost = ownsHost;
+        _timings = timings;
     }
 
-    private void SetupEndpoints()
-    {
-        _server.OnAssignment(HandleAssignmentAsync);
-        _server.OnMigration(HandleMigrationAsync);
-        _server.OnSuccession(HandleSuccessionAsync);
-        _server.OnResumedAnnouncement(HandleResumedAnnouncementAsync);
-        _server.OnHealth(HandleHealthAsync);
-    }
+    /// <summary>The shards running on this worker. Null when the worker was built with another shard host (tests).</summary>
+    public ShardManager? ShardManager => _host as ShardManager;
+
+    public string ProcessId => _processId;
+
+    /// <summary>The coordinator this worker currently reports to.</summary>
+    public string CoordinatorUrl => _coordinatorUrl;
+
+    /// <summary>The temporary coordinator this worker runs, if it took over.</summary>
+    internal ShardCoordinator? HostedCoordinator => _hosted;
 
     /// <summary>
-    /// Starts the worker, registers with coordinator, and begins metrics reporting.
+    /// Starts the worker: answers health checks, then reports to the coordinator. If the coordinator
+    /// isn't reachable yet the worker keeps trying in the background, and runs no shards until it is.
     /// Example: await worker.StartAsync(ct);
     /// </summary>
     public async Task StartAsync(CancellationToken ct = default)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(DistributedWorker));
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _stopped) == 1, this);
+        if (Interlocked.Exchange(ref _started, 1) == 1) return;
 
+        _server.Map("GET", "/health", HandleHealthAsync);
         _server.Start();
 
-        // Register with coordinator
-        await RegisterWithCoordinatorAsync(ct).ConfigureAwait(false);
+        if (await HeartbeatOnceAsync(ct).ConfigureAwait(false) == HeartbeatResult.Failed)
+            _logger.Log(LogLevel.Warning, $"Worker {_processId}: coordinator at {_coordinatorUrl} not reachable yet, retrying in the background");
 
-        // Start metrics reporting every 5 seconds
-        _metricsTimer.Change(5000, 5000);
-
-        _logger.Log(LogLevel.Information, $"DistributedWorker {_processId} started successfully");
+        _heartbeatLoop = Task.Run(() => RunHeartbeatLoopAsync(_cts.Token));
+        _leaseLoop = Task.Run(() => RunLeaseGuardAsync(_cts.Token));
+        _logger.Log(LogLevel.Information, $"DistributedWorker {_processId} started on {_workerUrl}");
     }
 
-    private async Task RegisterWithCoordinatorAsync(CancellationToken ct)
+    private async Task RunHeartbeatLoopAsync(CancellationToken ct)
     {
-        try
+        while (!ct.IsCancellationRequested)
         {
-            WorkerCapabilities capabilities = new(
-                MemoryMb: GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (1024 * 1024),
-                CpuCores: Environment.ProcessorCount,
-                Platform: Environment.OSVersion.Platform.ToString()
-            );
-
-            WorkerRegistrationRequest request = new(
-                ProcessId: _processId,
-                ListenUrl: _workerUrl,
-                MaxShards: null,
-                Capabilities: capabilities,
-                Timestamp: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-            );
-
-            WorkerRegistrationResponse? response = await _client.PostAsync<WorkerRegistrationRequest, WorkerRegistrationResponse>(
-                $"{_coordinatorUrl}/register",
-                request,
-                ct
-            ).ConfigureAwait(false);
-
-            if (response == null)
-            {
-                throw new InvalidOperationException("Registration failed: No response from coordinator");
-            }
-
-            _totalShards = response.TotalShards;
-            _shardManager.SetMaxConcurrency(response.MaxConcurrency);
-            _succession.LoadFrom(response.SuccessionOrder);
-
-            _logger.Log(LogLevel.Information, $"Registered with coordinator: {_totalShards} total shards, assigned shards: [{string.Join(", ", response.AssignedShards)}]");
-
-            // Start assigned shards
-            await StartMissingShardsAsync(response.AssignedShards, ct).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            _logger.Log(LogLevel.Error, $"Failed to register with coordinator: {ex.Message}", ex);
-            throw;
-        }
-    }
-
-    /// <summary>
-    /// Starts the shards that aren't already running. Assignments can repeat a shard this worker
-    /// has, for example when it registers again after the coordinator changes.
-    /// </summary>
-    private async Task StartMissingShardsAsync(IEnumerable<int> shardIds, CancellationToken ct)
-    {
-        foreach (int shardId in shardIds)
-        {
-            if (_shardManager.GetShard(shardId) is null)
-            {
-                await _shardManager.StartShardAsync(shardId, _totalShards, ct).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private async Task HandleAssignmentAsync(System.Net.HttpListenerContext context)
-    {
-        ShardAssignment? assignment = await _server.ReadJsonAsync<ShardAssignment>(context);
-        if (assignment == null)
-        {
-            await _server.RespondAsync(context, 400, new HttpErrorResponse { error = "Invalid assignment" });
-            return;
-        }
-
-        try
-        {
-            await StartMissingShardsAsync(assignment.Shards, CancellationToken.None).ConfigureAwait(false);
-            _logger.Log(LogLevel.Information, $"Applied shard assignment [{string.Join(", ", assignment.Shards)}] of {_totalShards} - Reason: {assignment.Reason}");
-
-            await _server.RespondAsync(context, 200, new SuccessResponse { success = true });
-        }
-        catch (Exception ex)
-        {
-            _logger.Log(LogLevel.Error, $"Failed to start assigned shards: {ex.Message}", ex);
-            await _server.RespondAsync(context, 500, new HttpErrorResponse { error = "Failed to start assigned shards" });
-        }
-    }
-
-    private async Task HandleMigrationAsync(System.Net.HttpListenerContext context)
-    {
-        ShardMigrationRequest? migration = await _server.ReadJsonAsync<ShardMigrationRequest>(context);
-        if (migration == null)
-        {
-            await _server.RespondAsync(context, 400, new HttpErrorResponse { error = "Invalid migration" });
-            return;
-        }
-
-        try
-        {
-            // This worker is the source, stop the shard
-            if (migration.FromNode == _processId)
-            {
-                await _shardManager.StopShardAsync(migration.ShardId).ConfigureAwait(false);
-                _logger.Log(LogLevel.Information, $"Migrated shard {migration.ShardId} to {migration.ToNode}");
-            }
-            // This worker is the target, start the shard (handled via /assignment)
-
-            await _server.RespondAsync(context, 200, new SuccessResponse { success = true });
-        }
-        catch (Exception ex)
-        {
-            _logger.Log(LogLevel.Error, $"Failed to handle migration: {ex.Message}", ex);
-            await _server.RespondAsync(context, 500, new HttpErrorResponse { error = "Failed to handle migration" });
-        }
-    }
-
-    private async Task HandleSuccessionAsync(System.Net.HttpListenerContext context)
-    {
-        SuccessionUpdate? update = await _server.ReadJsonAsync<SuccessionUpdate>(context);
-        if (update == null)
-        {
-            await _server.RespondAsync(context, 400, new HttpErrorResponse { error = "Invalid succession update" });
-            return;
-        }
-
-        _succession.LoadFrom(update.Succession);
-        int myPosition = _succession.GetPosition(_processId);
-        _logger.Log(LogLevel.Information, $"Succession updated: I am at position {myPosition} (1 = coordinator, 2 = next)");
-
-        await ShardHttpServer.RespondAsync(context, 204);
-    }
-
-    private async Task HandleResumedAnnouncementAsync(System.Net.HttpListenerContext context)
-    {
-        CoordinatorResumedAnnouncement? announcement = await _server.ReadJsonAsync<CoordinatorResumedAnnouncement>(context);
-        if (announcement == null)
-        {
-            await _server.RespondAsync(context, 400, new HttpErrorResponse { error = "Invalid announcement" });
-            return;
-        }
-
-        _logger.Log(LogLevel.Information, $"Original coordinator resumed at {announcement.ResumedCoordinatorUrl}");
-
-        // Update coordinator URL
-        _coordinatorUrl = ShardUrl.Normalize(announcement.ResumedCoordinatorUrl);
-
-        // Re-register with original coordinator
-        await _server.RespondAsync(context, 200, new SuccessResponse { success = true });
-
-        _ = Task.Run(async () =>
-        {
-            await Task.Delay(1000); // Small delay to let coordinator settle
             try
             {
-                await RegisterWithCoordinatorAsync(CancellationToken.None).ConfigureAwait(false);
+                await RetireHostedCoordinatorIfDoneAsync().ConfigureAwait(false);
+
+                if (NeedsSearch() && Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastSearch)) >= _timings.SearchInterval)
+                    await SearchForCoordinatorAsync(ct).ConfigureAwait(false);
+
+                // A coordinator that moved is asked again at once, at its new address
+                if (await HeartbeatOnceAsync(ct).ConfigureAwait(false) == HeartbeatResult.Redirected) continue;
+
+                await Task.Delay(NeedsSearch() ? _timings.SearchInterval : _timings.HeartbeatInterval, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
             }
             catch (Exception ex)
             {
-                _logger.Log(LogLevel.Error, $"Failed to re-register with resumed coordinator: {ex.Message}", ex);
+                _logger.Log(LogLevel.Error, $"Worker {_processId} heartbeat error: {ex.Message}", ex);
+                try { await Task.Delay(_timings.HeartbeatInterval, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
             }
-        });
+        }
     }
 
-    private async Task HandleHealthAsync(System.Net.HttpListenerContext context)
-    {
-        HealthCheckResponse response = new HealthCheckResponse(
-            Status: "healthy",
-            Shards: _shardManager.GetShardIds().ToList(),
-            IsCoordinator: false,
-            Timestamp: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-        );
+    private enum HeartbeatResult { Failed, Answered, Redirected }
 
-        await _server.RespondAsync(context, 200, response);
+    /// <summary>
+    /// True when the lease hasn't been renewed for <see cref="ClusterTimings.SearchAfter"/>, and the worker
+    /// knows other members to ask.
+    /// </summary>
+    private bool NeedsSearch()
+    {
+        long last = Interlocked.Read(ref _lastAccepted);
+        return _members.Count > 0 && (last == 0 || Stopwatch.GetElapsedTime(last) >= _timings.SearchAfter);
     }
 
-    private void SendMetrics(object? state)
+    /// <summary>
+    /// Sends one heartbeat and applies the reply.
+    /// </summary>
+    private async Task<HeartbeatResult> HeartbeatOnceAsync(CancellationToken ct)
     {
-        if (_disposed) return;
+        string coordinatorUrl = _coordinatorUrl;
+        WorkerHeartbeat heartbeat = new(
+            ProcessId: _processId,
+            ListenUrl: _workerUrl,
+            Term: Interlocked.Read(ref _term),
+            MaxShards: null,
+            RunningShards: _host.GetShardIds().Order().ToList(),
+            TotalShards: _totalShards,
+            KnownMembers: _members.GetAll(),
+            Metrics: CollectMetrics());
 
+        long sentAt = Stopwatch.GetTimestamp();
+        HeartbeatReply? reply;
         try
         {
-            ShardInfo[] shardInfos = _shardManager.GetAllShardInfos();
-            List<ShardMetrics> shardMetrics = shardInfos.Select(s => new ShardMetrics(
-                Id: s.Id,
-                Status: s.Status.ToString(),
-                GuildCount: s.GuildCount,
-                GatewayLatency: s.Latency,
-                EventsPerSecond: s.EventsPerSecond,
-                CommandsPerSecond: s.CommandsPerSecond
-            )).ToList();
-
-            WorkerMetrics metrics = new(
-                ProcessId: _processId,
-                Timestamp: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                CpuUsage: GetCpuUsage(),
-                MemoryUsageMb: GetMemoryUsage() / (1024 * 1024),
-                Shards: shardMetrics,
-                Health: "healthy"
-            );
-
-            _ = Task.Run(async () =>
+            reply = await _client.PostAsync<WorkerHeartbeat, HeartbeatReply>($"{coordinatorUrl}/heartbeat", heartbeat, _timings.RequestTimeout, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            if (!_reportedOutage)
             {
+                _reportedOutage = true;
+                string reason = ex is ClusterHttpException { StatusCode: HttpStatusCode.Conflict } ? "it is out of date" : ex.Message;
+                _logger.Log(LogLevel.Warning, $"Worker {_processId}: heartbeat to {coordinatorUrl} failed ({reason})");
+            }
+            return HeartbeatResult.Failed;
+        }
+        if (reply is null) return HeartbeatResult.Failed;
+
+        if (!string.IsNullOrEmpty(reply.MovedTo))
+        {
+            string movedTo = ShardUrl.Normalize(reply.MovedTo);
+            if (string.Equals(movedTo, coordinatorUrl, StringComparison.OrdinalIgnoreCase)) return HeartbeatResult.Failed;
+            _coordinatorUrl = movedTo;
+            _logger.Log(LogLevel.Information, $"Worker {_processId}: coordinator moved to {movedTo}");
+            return HeartbeatResult.Redirected;
+        }
+
+        // A reply from an older term than one this worker already followed is out of date
+        if (reply.Term < Interlocked.Read(ref _term)) return HeartbeatResult.Failed;
+
+        Interlocked.Exchange(ref _term, reply.Term);
+        _members.LoadFrom(reply.Members);
+        if (!reply.LeaseGranted) return HeartbeatResult.Answered;
+
+        _reportedNoTakeover = false;
+        if (_reportedOutage)
+        {
+            _reportedOutage = false;
+            _logger.Log(LogLevel.Information, $"Worker {_processId}: coordinator {reply.CoordinatorId} at {coordinatorUrl} is answering again");
+        }
+        Interlocked.Exchange(ref _lastAccepted, sentAt);
+        await ApplyAsync(reply, ct).ConfigureAwait(false);
+        return HeartbeatResult.Answered;
+    }
+
+    /// <summary>
+    /// Makes the running shards match the reply: stops the ones not listed, then starts the missing ones.
+    /// A shard that fails to start is logged and the others still start.
+    /// </summary>
+    private async Task ApplyAsync(HeartbeatReply reply, CancellationToken ct)
+    {
+        await _shardLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            _host.SetMaxConcurrency(reply.MaxConcurrency);
+            _maxConcurrency = reply.MaxConcurrency;
+
+            if (reply.TotalShards != _totalShards)
+            {
+                if (_host.GetShardIds().Length > 0)
+                {
+                    _logger.Log(LogLevel.Warning, $"Worker {_processId}: shard count changed from {_totalShards} to {reply.TotalShards}, restarting its shards");
+                    await StopAllShardsAsync().ConfigureAwait(false);
+                }
+                _totalShards = reply.TotalShards;
+            }
+
+            HashSet<int> desired = reply.Shards.ToHashSet();
+            int[] running = _host.GetShardIds();
+            await Task.WhenAll(running.Where(s => !desired.Contains(s)).Select(_host.StopShardAsync)).ConfigureAwait(false);
+
+            // Shards start in the background: identifying waits up to 5 s per shard, and the heartbeats must go on.
+            // The host lists a shard as running from the moment it starts, so it counts as running everywhere.
+            foreach (int shardId in desired.Except(running).Order())
+            {
+                if (!LeaseIsCurrent()) break;
+                Task start;
                 try
                 {
-                    await _client.PostAsync($"{_coordinatorUrl}/metrics", metrics, CancellationToken.None).ConfigureAwait(false);
+                    start = _host.StartAsync(shardId, _totalShards, _startCts.Token);
                 }
                 catch (Exception ex)
                 {
-                    _logger.Log(LogLevel.Error, $"Failed to send metrics: {ex.Message}", ex);
+                    _logger.Log(LogLevel.Error, $"Worker {_processId}: shard {shardId} failed to start: {ex.Message}", ex);
+                    continue;
                 }
-            });
+                _ = ObserveStartAsync(shardId, start);
+            }
+        }
+        finally
+        {
+            _shardLock.Release();
+        }
+    }
+
+    private async Task ObserveStartAsync(int shardId, Task start)
+    {
+        try
+        {
+            await start.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopped while starting: the lease ran out or the worker is stopping
         }
         catch (Exception ex)
         {
-            _logger.Log(LogLevel.Error, $"Error collecting metrics: {ex.Message}", ex);
+            _logger.Log(LogLevel.Error, $"Worker {_processId}: shard {shardId} failed to start: {ex.Message}", ex);
         }
     }
 
-    private static long _lastCpuTime;
-    private static long _lastWallTime;
-    private static readonly object _cpuLock = new();
-
-    private static double GetCpuUsage()
+    /// <summary>
+    /// Cancels shards still starting, then stops every shard. Call with <see cref="_shardLock"/> held.
+    /// </summary>
+    private async Task StopAllShardsAsync()
     {
+        CancellationTokenSource starting = _startCts;
+        _startCts = new CancellationTokenSource();
+        try { await starting.CancelAsync().ConfigureAwait(false); }
+        finally { starting.Dispose(); }
+        await _host.StopAllAsync().ConfigureAwait(false);
+    }
+
+    private bool LeaseIsCurrent()
+    {
+        long last = Interlocked.Read(ref _lastAccepted);
+        return last != 0 && Stopwatch.GetElapsedTime(last) < _timings.Lease;
+    }
+
+    /// <summary>
+    /// Stops every shard once the lease runs out. By the time the coordinator gives them to another worker,
+    /// they have stopped here, even if this worker is only cut off and still connected to Discord.
+    /// </summary>
+    private async Task RunLeaseGuardAsync(CancellationToken ct)
+    {
+        TimeSpan interval = TimeSpan.FromTicks(Math.Clamp(_timings.Lease.Ticks / 30, TimeSpan.TicksPerMillisecond * 10, TimeSpan.TicksPerSecond));
+        using PeriodicTimer timer = new(interval);
         try
         {
-            Process process = Process.GetCurrentProcess();
-            long currentWallTime = Stopwatch.GetTimestamp();
-            long currentCpuTime = process.TotalProcessorTime.Ticks;
-
-            double cpuUsage = 0;
-            lock (_cpuLock)
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
-                if (_lastWallTime != 0)
+                if (LeaseIsCurrent() || _host.GetShardIds().Length == 0) continue;
+
+                await _shardLock.WaitAsync(ct).ConfigureAwait(false);
+                try
                 {
-                    double wallDelta = (currentWallTime - _lastWallTime) / (double)Stopwatch.Frequency;
-                    double cpuDelta = (currentCpuTime - _lastCpuTime) / (double)TimeSpan.TicksPerSecond;
-                    cpuUsage = cpuDelta / (Environment.ProcessorCount * wallDelta);
+                    if (LeaseIsCurrent()) continue;
+                    int[] running = _host.GetShardIds();
+                    if (running.Length == 0) continue;
+
+                    _logger.Log(LogLevel.Error, $"Worker {_processId}: no coordinator has renewed the lease in {_timings.Lease.TotalSeconds:F0}s, stopping shards [{string.Join(", ", running.Order())}] so none can run twice");
+                    await StopAllShardsAsync().ConfigureAwait(false);
                 }
-                _lastCpuTime = currentCpuTime;
-                _lastWallTime = currentWallTime;
+                finally
+                {
+                    _shardLock.Release();
+                }
             }
-            return Math.Max(0, Math.Min(1, cpuUsage));
         }
-        catch
+        catch (OperationCanceledException)
         {
-            return 0;
+            // Stopped
         }
     }
 
-    private static long GetMemoryUsage()
+    /// <summary>
+    /// Asks the original coordinator and every known member who is coordinating. Follows the active
+    /// coordinator with the highest term. If there is none, a takeover needs votes from more than half of
+    /// the members: this worker, and every reachable worker that has also lost its coordinator. A worker
+    /// that still has one doesn't vote, so a worker cut off on its own can't take over. The first voter
+    /// in succession order takes over.
+    /// </summary>
+    private async Task SearchForCoordinatorAsync(CancellationToken ct)
+    {
+        Interlocked.Exchange(ref _lastSearch, Stopwatch.GetTimestamp());
+        List<SuccessionEntry> members = _members.GetAll();
+
+        string[] urls = members.Where(m => m.ProcessId != _processId).Select(m => m.Url).Append(_originalUrl).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        HealthCheckResponse?[] answers = await Task.WhenAll(urls.Select(url => ProbeAsync(url, ct))).ConfigureAwait(false);
+
+        long term = Interlocked.Read(ref _term);
+        (string Url, HealthCheckResponse Health)? best = urls.Zip(answers)
+            .Where(x => x.Second is { IsCoordinator: true, IsActiveCoordinator: true } && x.Second.Term >= term)
+            .OrderByDescending(x => x.Second!.Term)
+            .Select(x => ((string, HealthCheckResponse)?)(x.First, x.Second!))
+            .FirstOrDefault();
+
+        ShardCoordinator? hosted = _hosted;
+        if (hosted is { IsActive: true } && (best is null || hosted.Term >= best.Value.Health.Term))
+        {
+            _coordinatorUrl = _workerUrl;
+            return;
+        }
+
+        if (best is { } found)
+        {
+            if (!string.Equals(found.Url, _coordinatorUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.Log(LogLevel.Information, $"Worker {_processId}: following coordinator {found.Health.ProcessId} at {found.Url} (term {found.Health.Term})");
+                _coordinatorUrl = found.Url;
+            }
+            return;
+        }
+
+        if (members.Count == 0 || _totalShards <= 0) return;
+
+        HashSet<string> voters = answers
+            .Where(a => a is { IsActiveCoordinator: false, HasCoordinator: false })
+            .Select(a => a!.ProcessId)
+            .ToHashSet(StringComparer.Ordinal);
+        voters.Add(_processId);
+        int votes = members.Count(m => voters.Contains(m.ProcessId));
+        if (votes * 2 <= members.Count)
+        {
+            if (!_reportedNoTakeover)
+            {
+                _reportedNoTakeover = true;
+                _logger.Log(LogLevel.Warning, $"Worker {_processId}: no coordinator found, and only {votes} of {members.Count} members have lost theirs, so none may take over. Check that workers can reach each other's listen URLs.");
+            }
+            return;
+        }
+
+        SuccessionEntry? first = members.FirstOrDefault(m => !m.IsOriginalCoordinator && voters.Contains(m.ProcessId));
+        if (first?.ProcessId == _processId)
+            await BecomeCoordinatorAsync(members, ct).ConfigureAwait(false);
+    }
+
+    private async Task<HealthCheckResponse?> ProbeAsync(string url, CancellationToken ct)
     {
         try
         {
-            return Process.GetCurrentProcess().WorkingSet64;
+            return await _client.GetAsync<HealthCheckResponse>($"{url}/health", _timings.RequestTimeout, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    private async Task BecomeCoordinatorAsync(List<SuccessionEntry> members, CancellationToken ct)
+    {
+        await _coordinatorLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_hosted is { IsActive: true }) return;
+            if (_hosted is { } old)
+            {
+                await old.StopAsync().ConfigureAwait(false);
+                _hosted = null;
+            }
+
+            long term = Math.Max(Interlocked.Read(ref _term) + 1, ClusterAuth.NowMs());
+            ShardCoordinator coordinator = new(new CoordinatorSetup
+            {
+                Server = _server,
+                OwnsServer = false,
+                Client = _client,
+                OwnsClient = false,
+                Id = _processId,
+                Url = _workerUrl,
+                Logger = _logger,
+                IsOriginal = false,
+                OriginalUrl = _originalUrl,
+                Term = term,
+                TotalShards = _totalShards,
+                MaxConcurrency = _maxConcurrency,
+                Members = members,
+                MapHealth = false,
+                Timings = _timings
+            });
+            await coordinator.StartAsync(ct).ConfigureAwait(false);
+            _hosted = coordinator;
+            _coordinatorUrl = _workerUrl;
+            _logger.Log(LogLevel.Warning, $"Worker {_processId}: no coordinator reachable, took over as temporary coordinator (term {term})");
+        }
+        finally
+        {
+            _coordinatorLock.Release();
+        }
+    }
+
+    private async Task RetireHostedCoordinatorIfDoneAsync()
+    {
+        // Kept while active, and while it still points workers to the coordinator it handed over to
+        ShardCoordinator? hosted = _hosted;
+        if (hosted is null || hosted.IsActive || hosted.IsSteppingDown) return;
+
+        await _coordinatorLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (ReferenceEquals(_hosted, hosted))
+            {
+                await hosted.StopAsync().ConfigureAwait(false);
+                _hosted = null;
+
+                // Its term no longer means anything: this worker may follow whichever coordinator is active
+                Interlocked.Exchange(ref _term, 0);
+            }
+        }
+        finally
+        {
+            _coordinatorLock.Release();
+        }
+    }
+
+    private Task HandleHealthAsync(ClusterRequest request)
+    {
+        List<int> running = _host.GetShardIds().Order().ToList();
+        ShardCoordinator? hosted = _hosted;
+        bool hasCoordinator = !NeedsSearch() && Interlocked.Read(ref _lastAccepted) != 0;
+        HealthCheckResponse health = hosted is not null && !hosted.IsRetired
+            ? hosted.GetHealth() with { Shards = running, HasCoordinator = hosted.IsActive || hasCoordinator }
+            : new HealthCheckResponse(
+                Status: "healthy",
+                ProcessId: _processId,
+                IsCoordinator: false,
+                IsActiveCoordinator: false,
+                HasCoordinator: hasCoordinator,
+                Term: Interlocked.Read(ref _term),
+                Shards: running,
+                Timestamp: ClusterAuth.NowMs());
+        return _server.RespondAsync(request, 200, health);
+    }
+
+    private WorkerMetrics CollectMetrics()
+    {
+        List<ShardMetrics> shards = _host.GetAllShardInfos().Select(s => new ShardMetrics(
+            // The host's own figures are always complete; the fields are nullable only for shared views
+            Id: s.Id ?? 0,
+            Status: (s.Status ?? ShardStatus.Disconnected).ToString(),
+            GuildCount: s.GuildCount ?? 0,
+            GatewayLatency: s.Latency ?? -1,
+            EventsPerSecond: s.EventsPerSecond ?? 0,
+            CommandsPerSecond: s.CommandsPerSecond ?? 0)).ToList();
+
+        (double cpu, long memoryMb) = ReadProcessUsage();
+        return new WorkerMetrics(cpu, memoryMb, shards);
+    }
+
+    private (double Cpu, long MemoryMb) ReadProcessUsage()
+    {
+        try
+        {
+            using Process process = Process.GetCurrentProcess();
+            long wallTime = Stopwatch.GetTimestamp();
+            long cpuTime = process.TotalProcessorTime.Ticks;
+            long memoryMb = process.WorkingSet64 / (1024 * 1024);
+
+            double cpu = 0;
+            if (_lastWallTime != 0)
+            {
+                double wallSeconds = (wallTime - _lastWallTime) / (double)Stopwatch.Frequency;
+                double cpuSeconds = (cpuTime - _lastCpuTime) / (double)TimeSpan.TicksPerSecond;
+                if (wallSeconds > 0) cpu = cpuSeconds / (Environment.ProcessorCount * wallSeconds);
+            }
+            _lastCpuTime = cpuTime;
+            _lastWallTime = wallTime;
+            return (Math.Clamp(cpu, 0, 1), memoryMb);
         }
         catch
         {
-            return 0;
+            return (0, 0);
         }
     }
 
     /// <summary>
-    /// Gets the shard manager for accessing local shards.
-    /// Example: var shardManager = worker.ShardManager;
-    /// </summary>
-    public ShardManager ShardManager => _shardManager;
-
-    /// <summary>
-    /// Gets the worker ID (process ID).
-    /// Example: string id = worker.ProcessId;
-    /// </summary>
-    public string ProcessId => _processId;
-
-    /// <summary>
-    /// Detects if this worker should become the coordinator (if current coordinator failed).
-    /// Example: if (worker.ShouldBecomeCoordinator()) { ... }
-    /// </summary>
-    public bool ShouldBecomeCoordinator()
-    {
-        return _succession.GetPosition(_processId) == 1; // Position 1 = coordinator
-    }
-
-    /// <summary>
-    /// Stops the worker, unregisters from coordinator, and shuts down all shards.
+    /// Stops the worker: stops its shards, then tells the coordinator it left so they move at once.
+    /// Safe to call more than once.
     /// Example: await worker.StopAsync();
     /// </summary>
     public async Task StopAsync()
     {
-        if (_disposed) return;
+        if (Interlocked.Exchange(ref _stopped, 1) == 1) return;
 
+        await _cts.CancelAsync().ConfigureAwait(false);
+        foreach (Task? loop in new[] { _heartbeatLoop, _leaseLoop })
+        {
+            if (loop is null) continue;
+            try { await loop.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
+            catch { /* Best effort */ }
+        }
+
+        await _shardLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            // Stop metrics reporting
-            _metricsTimer.Change(Timeout.Infinite, Timeout.Infinite);
-
-            // Stop all shards
-            foreach (int shardId in _shardManager.GetShardIds())
-            {
-                await _shardManager.StopShardAsync(shardId).ConfigureAwait(false);
-            }
-
-            // Stop HTTP server (Dispose stops the listener)
-            // No explicit Stop method, handled in Dispose
+            await StopAllShardsAsync().ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
-            // Swallow exceptions during shutdown
+            _logger.Log(LogLevel.Error, $"Worker {_processId}: error stopping shards: {ex.Message}", ex);
         }
+        finally
+        {
+            _shardLock.Release();
+        }
+
+        // Only after the shards stopped, so the coordinator can't start them elsewhere while they still run here
+        if (Volatile.Read(ref _started) == 1)
+        {
+            try
+            {
+                await _client.PostAsync($"{_coordinatorUrl}/unregister", new UnregisterRequest(_processId), _timings.RequestTimeout).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.Log(LogLevel.Warning, $"Worker {_processId}: couldn't tell the coordinator it left ({ex.Message}); its shards move after the timeout");
+            }
+        }
+
+        if (_hosted is { } hosted)
+        {
+            await hosted.StopAsync().ConfigureAwait(false);
+            _hosted = null;
+        }
+        _logger.Log(LogLevel.Information, $"DistributedWorker {_processId} stopped");
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-
-        _metricsTimer.Dispose();
-        _shardManager.Dispose();
+        StopAsync().GetAwaiter().GetResult();
         _server.Dispose();
         _client.Dispose();
-
-        _logger.Log(LogLevel.Information, $"DistributedWorker {_processId} disposed");
+        if (_ownsHost && _host is IDisposable disposable) disposable.Dispose();
+        _startCts.Dispose();
+        _cts.Dispose();
     }
 }

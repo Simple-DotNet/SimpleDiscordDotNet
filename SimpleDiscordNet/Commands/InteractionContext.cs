@@ -57,11 +57,16 @@ public sealed partial class InteractionContext
     public Entities.DiscordChannel? Channel => _channelIdUlong.HasValue ? Context.DiscordContext.GetChannel(_channelIdUlong.Value) : null;
 
     /// <summary>
-    /// The shard ID that received this interaction (0-based).
-    /// Null if bot is not using sharding.
-    /// Example: int? shard = ctx.ShardId;
+    /// What the bot's owner shares about the receiving shard for this server, or null. Handlers get it only
+    /// through a [ShardContext] parameter.
     /// </summary>
-    public int? ShardId => _evt.ShardId;
+    internal Sharding.ShardInfo? SharedShard => _evt.ShardLookup?.Invoke();
+
+    /// <summary>The bot's named server lists, for [ServerList] checks.</summary>
+    internal NamedIdLists? ServerLists => _evt.ServerLists;
+
+    /// <summary>The bot's named user lists, for [RequireUserList] checks.</summary>
+    internal NamedIdLists? UserLists => _evt.UserLists;
 
     // Expose the raw event for maximum flexibility
     public InteractionCreateEvent Event => _evt;

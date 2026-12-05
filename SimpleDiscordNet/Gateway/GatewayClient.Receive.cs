@@ -83,7 +83,7 @@ internal sealed partial class GatewayClient
         switch (payload.op)
         {
             case 0: // Dispatch
-                HandleDispatch(payload.t, payload.d);
+                HandleDispatch(payload.t, payload.d, payload.s);
                 break;
 
             case 1: // Heartbeat request: Discord wants one now, without waiting for the interval
@@ -123,6 +123,7 @@ internal sealed partial class GatewayClient
                 break;
 
             case 11: // Heartbeat ACK
+                RecordHeartbeatAck();
                 _awaitingHeartbeatAck = false;
                 Interlocked.Exchange(ref _missedHeartbeatAcks, 0);
                 break;
@@ -132,7 +133,11 @@ internal sealed partial class GatewayClient
     private async Task HandleCloseFrameAsync(WebSocketReceiveResult result, CancellationToken ct)
     {
         int closeCode = (int)(result.CloseStatus ?? WebSocketCloseStatus.Empty);
-        WebSocketException closeError = new(closeCode, $"Close: {closeCode} - {result.CloseStatusDescription}");
+        RecordClose(closeCode);
+        string description = closeCode == 4011
+            ? "Discord requires more shards for this bot (sharding required). Use WithShards() to run the count Discord recommends, or RestartWithShardCountAsync to change it while running."
+            : result.CloseStatusDescription ?? string.Empty;
+        WebSocketException closeError = new(closeCode, $"Close: {closeCode} - {description}");
         Error?.Invoke(this, closeError);
 
         if (IsFatalCloseCode(closeCode))

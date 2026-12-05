@@ -18,19 +18,28 @@ internal sealed class RestClient : IDisposable
     private readonly NativeLogger _logger;
     private readonly RateLimiter _rateLimiter;
 
-    internal const string DefaultBaseUrl = "https://discord.com/api/v10";
     private const int MaxRetries = 5;
     private readonly string _baseUrl;
 
-    public RestClient(HttpClient http, string token, JsonSerializerOptions json, NativeLogger logger, RateLimiter limiter, string? baseUrl = null)
+    /// <summary>Told about every call when it ends, for the bot's statistics. Null when nothing listens.</summary>
+    internal IRestObserver? Observer { get; set; }
+
+    private readonly ProtectedToken _token;
+
+    /// <summary>Decides each call's server and priority, and holds it at a cap. Null sends every call as Normal.</summary>
+    internal ITrafficPolicy? Traffic { get; set; }
+
+    /// <param name="baseUrl">The prefix for every route, from <see cref="DiscordAddresses"/>. Discord's own by default.</param>
+    public RestClient(HttpClient http, ProtectedToken token, JsonSerializerOptions json, NativeLogger logger, RateLimiter limiter, string baseUrl = DiscordAddresses.DefaultRest)
     {
+        _token = token;
         _http = http;
         _json = json;
         _logger = logger;
         _rateLimiter = limiter;
-        _baseUrl = (baseUrl ?? DefaultBaseUrl).TrimEnd('/');
+        _baseUrl = (baseUrl ?? DiscordAddresses.DefaultRest).TrimEnd('/');
 
-        _http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bot", token);
+        // The token isn't put in the client's default headers, where it would sit in plain text; each call adds it
         _http.DefaultRequestHeaders.UserAgent.ParseAdd(LibraryInfo.UserAgent);
     }
 
@@ -83,71 +92,94 @@ internal sealed class RestClient : IDisposable
     {
         string loggableRoute = RestRoute.Redact(route);
         int retryCount = 0;
-
-        while (true)
+        long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        bool noted = false;
+        // Once per call, not per retry; a call dropped at its cap throws here and is not counted as sent
+        RestTicket ticket = Traffic is { } traffic ? await traffic.AdmitAsync(route, ct).ConfigureAwait(false) : RestTicket.ForRoute(route);
+        try
         {
-            // Acquire rate limit slot
-            using RateLimitHandle handle = await _rateLimiter.AcquireAsync(method, route, ct).ConfigureAwait(false);
-
-            using HttpContent? content = contentFactory();
-            using HttpRequestMessage req = new(method, _baseUrl + route);
-            req.Content = content;
-            if (auditReason is not null)
+            while (true)
             {
-                req.Headers.TryAddWithoutValidation("X-Audit-Log-Reason", Uri.EscapeDataString(auditReason));
-            }
+                // Acquire rate limit slot
+                using RateLimitHandle handle = await _rateLimiter.AcquireAsync(method, route, ticket, ct).ConfigureAwait(false);
 
-            HttpResponseMessage res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-
-            // Update rate limit info from response headers
-            await _rateLimiter.UpdateFromResponseAsync(method, route, res).ConfigureAwait(false);
-
-            // Handle 429 (Too Many Requests)
-            if ((int)res.StatusCode == 429)
-            {
-                retryCount++;
-
-                if (retryCount > MaxRetries)
+                using HttpContent? content = contentFactory();
+                using HttpRequestMessage req = new(method, _baseUrl + route);
+                req.Headers.TryAddWithoutValidation("Authorization", _token.AuthorizationHeader());
+                req.Content = content;
+                if (auditReason is not null)
                 {
-                    _logger.Log(LogLevel.Error, $"Rate limit retry exhausted for {loggableRoute} after {MaxRetries} attempts");
+                    req.Headers.TryAddWithoutValidation("X-Audit-Log-Reason", Uri.EscapeDataString(auditReason));
+                }
+
+                HttpResponseMessage res = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+
+                // Update rate limit info from response headers
+                await _rateLimiter.UpdateFromResponseAsync(method, route, res).ConfigureAwait(false);
+
+                // Handle 429 (Too Many Requests)
+                if ((int)res.StatusCode == 429)
+                {
+                    retryCount++;
+
+                    if (retryCount > MaxRetries)
+                    {
+                        _logger.Log(LogLevel.Error, $"Rate limit retry exhausted for {loggableRoute} after {MaxRetries} attempts");
+                        Observer?.Completed(route, 429, startedAt);
+                        noted = true;
+                        res.Dispose();
+                        throw new HttpRequestException($"Rate limit retry exhausted for {loggableRoute} after {MaxRetries} attempts");
+                    }
+
+                    // Update bucket with 429 information and wait
+                    Observer?.RateLimited(route, res.Headers.TryGetValues("X-RateLimit-Scope", out IEnumerable<string>? scope) && scope.Contains("shared"));
+                    await _rateLimiter.Handle429Async(method, route, res, ct).ConfigureAwait(false);
+
+                    TimeSpan retryAfter = RateLimitBucket.GetRetryAfter(res);
+                    _logger.Log(LogLevel.Warning, $"Rate limited on {loggableRoute}. Retry {retryCount}/{MaxRetries} after {retryAfter.TotalSeconds:F1}s");
+
                     res.Dispose();
-                    throw new HttpRequestException($"Rate limit retry exhausted for {loggableRoute} after {MaxRetries} attempts");
+                    await Task.Delay(retryAfter, ct).ConfigureAwait(false);
+
+                    // Retry the request
+                    continue;
                 }
 
-                // Update bucket with 429 information and wait
-                await _rateLimiter.Handle429Async(method, route, res, ct).ConfigureAwait(false);
-
-                TimeSpan retryAfter = RateLimitBucket.GetRetryAfter(res);
-                _logger.Log(LogLevel.Warning, $"Rate limited on {loggableRoute}. Retry {retryCount}/{MaxRetries} after {retryAfter.TotalSeconds:F1}s");
-
-                res.Dispose();
-                await Task.Delay(retryAfter, ct).ConfigureAwait(false);
-
-                // Retry the request
-                continue;
-            }
-
-            // Handle 5xx server errors with exponential backoff
-            if ((int)res.StatusCode >= 500 && (int)res.StatusCode < 600 && method != HttpMethod.Post)
-            {
-                retryCount++;
-
-                if (retryCount > MaxRetries)
+                // Handle 5xx server errors with exponential backoff
+                if ((int)res.StatusCode >= 500 && (int)res.StatusCode < 600 && method != HttpMethod.Post)
                 {
-                    _logger.Log(LogLevel.Error, $"Server error retry exhausted for {loggableRoute} after {MaxRetries} attempts");
-                    return res;
+                    retryCount++;
+
+                    if (retryCount > MaxRetries)
+                    {
+                        _logger.Log(LogLevel.Error, $"Server error retry exhausted for {loggableRoute} after {MaxRetries} attempts");
+                        Observer?.Completed(route, (int)res.StatusCode, startedAt);
+                        return res;
+                    }
+
+                    TimeSpan backoff = TimeSpan.FromSeconds(Math.Pow(2, retryCount - 1)); // Exponential backoff: 1s, 2s, 4s, 8s, 16s
+                    _logger.Log(LogLevel.Warning, $"Server error {res.StatusCode} on {loggableRoute}. Retry {retryCount}/{MaxRetries} after {backoff.TotalSeconds}s");
+
+                    res.Dispose();
+                    await Task.Delay(backoff, ct).ConfigureAwait(false);
+                    continue;
                 }
 
-                TimeSpan backoff = TimeSpan.FromSeconds(Math.Pow(2, retryCount - 1)); // Exponential backoff: 1s, 2s, 4s, 8s, 16s
-                _logger.Log(LogLevel.Warning, $"Server error {res.StatusCode} on {loggableRoute}. Retry {retryCount}/{MaxRetries} after {backoff.TotalSeconds}s");
-
-                res.Dispose();
-                await Task.Delay(backoff, ct).ConfigureAwait(false);
-                continue;
+                Observer?.Completed(route, (int)res.StatusCode, startedAt);
+                return res;
             }
-
-            return res;
         }
+        // Records the failure without catching it; status 0 means no answer from Discord
+        catch (Exception) when (!noted && Observer is { } observer && !ct.IsCancellationRequested && Note(observer, route, startedAt))
+        {
+            throw;
+        }
+    }
+
+    private static bool Note(IRestObserver observer, string route, long startedAt)
+    {
+        observer.Completed(route, 0, startedAt);
+        return false;
     }
 
     public async Task<T?> GetAsync<T>(string route, CancellationToken ct)
@@ -156,7 +188,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on GET {RestRoute.Redact(route)}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on GET {RestRoute.Redact(route)}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -169,7 +201,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT {RestRoute.Redact(route)}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT {RestRoute.Redact(route)}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -180,7 +212,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST {RestRoute.Redact(route)}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST {RestRoute.Redact(route)}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -191,7 +223,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH {RestRoute.Redact(route)}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH {RestRoute.Redact(route)}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -204,7 +236,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE {RestRoute.Redact(route)}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE {RestRoute.Redact(route)}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -215,7 +247,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST {RestRoute.Redact(route)}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST {RestRoute.Redact(route)}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -228,7 +260,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH {RestRoute.Redact(route)}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH {RestRoute.Redact(route)}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -240,7 +272,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST (multipart) {RestRoute.Redact(route)}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST (multipart) {RestRoute.Redact(route)}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -252,7 +284,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST (multipart) {RestRoute.Redact(route)}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST (multipart) {RestRoute.Redact(route)}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -266,7 +298,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST (multipart) {RestRoute.Redact(route)}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST (multipart) {RestRoute.Redact(route)}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -280,7 +312,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH (multipart) {RestRoute.Redact(route)}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH (multipart) {RestRoute.Redact(route)}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -360,7 +392,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/permissions/{overwriteId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/permissions/{overwriteId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -374,7 +406,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/roles. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/roles. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -390,7 +422,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/roles/{roleId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/roles/{roleId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -406,7 +438,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/roles/{roleId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/roles/{roleId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -422,7 +454,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/channels. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/channels. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -438,7 +470,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /channels/{channelId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /channels/{channelId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -454,7 +486,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -487,12 +519,52 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /channels/{channelId}/messages/{messageId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /channels/{channelId}/messages/{messageId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         return await JsonSerializer.DeserializeAsync<T>(s, _json, ct).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Sends a request the caller built, through the same rate limiter and retries as every other call.
+    /// The route is the part after the base address and must start with '/'. Error statuses are returned.
+    /// </summary>
+    public Task<SimpleDiscordNet.Entities.RawRestResponse> SendRawAsync(HttpMethod method, string route, ReadOnlyMemory<byte> jsonBody, string? auditReason, CancellationToken ct)
+        => SendRawAsync(method, route, jsonBody, "application/json", auditReason, ct);
+
+    /// <summary>A raw call with a body of any type, such as a multipart upload a hosted client sent. The type is passed on as given.</summary>
+    public async Task<SimpleDiscordNet.Entities.RawRestResponse> SendRawAsync(HttpMethod method, string route, ReadOnlyMemory<byte> requestBody, string? contentType, string? auditReason, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        if (string.IsNullOrEmpty(route) || route[0] != '/' || route.Contains('\\') || route.Contains("://", StringComparison.Ordinal))
+            throw new ArgumentException("The route must be a path that starts with '/', for example /channels/123/messages.", nameof(route));
+
+        using HttpResponseMessage res = await SendCoreAsync(method, route, () =>
+        {
+            if (requestBody.IsEmpty) return null;
+            ReadOnlyMemoryContent content = new(requestBody);
+            // Parsed, so a multipart boundary is kept; a type that can't be parsed falls back to JSON
+            content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.TryParse(contentType ?? "application/json", out System.Net.Http.Headers.MediaTypeHeaderValue? type)
+                ? type
+                : new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+            return content;
+        }, auditReason, ct).ConfigureAwait(false);
+
+        byte[] body = await res.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        return new SimpleDiscordNet.Entities.RawRestResponse
+        {
+            StatusCode = (int)res.StatusCode,
+            Body = body,
+            ContentType = res.Content.Headers.ContentType?.MediaType
+        };
+    }
+
+    /// <summary>
+    /// Reads Discord's recommended shard count and the token's session-start limit (GET /gateway/bot).
+    /// </summary>
+    public Task<SimpleDiscordNet.Sharding.GatewayBotResponse?> GetGatewayBotAsync(CancellationToken ct)
+        => GetAsync<SimpleDiscordNet.Sharding.GatewayBotResponse>("/gateway/bot", ct);
 
     /// <summary>
     /// Delete a message.
@@ -503,7 +575,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/{messageId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/{messageId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -518,7 +590,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /channels/{channelId}/messages/bulk-delete. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /channels/{channelId}/messages/bulk-delete. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -534,7 +606,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /channels/{channelId}/messages/{messageId}/reactions/{emoji}/@me. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /channels/{channelId}/messages/{messageId}/reactions/{emoji}/@me. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -548,7 +620,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/{messageId}/reactions/{emoji}/@me. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/{messageId}/reactions/{emoji}/@me. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -562,7 +634,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/{messageId}/reactions/{emoji}/{userId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/{messageId}/reactions/{emoji}/{userId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -582,7 +654,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/{messageId}/reactions. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/{messageId}/reactions. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -596,7 +668,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/{messageId}/reactions/{emoji}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/{messageId}/reactions/{emoji}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -612,7 +684,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /channels/{channelId}/messages/pins/{messageId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /channels/{channelId}/messages/pins/{messageId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -626,7 +698,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/pins/{messageId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{channelId}/messages/pins/{messageId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -695,7 +767,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/members/{userId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/members/{userId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -709,7 +781,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/members/{userId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/members/{userId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -726,7 +798,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /guilds/{guildId}/bans/{userId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /guilds/{guildId}/bans/{userId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -752,7 +824,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/bans/{userId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/bans/{userId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -783,7 +855,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /guilds/{guildId}/members/{userId}/roles/{roleId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /guilds/{guildId}/members/{userId}/roles/{roleId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -797,7 +869,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/members/{userId}/roles/{roleId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/members/{userId}/roles/{roleId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -813,7 +885,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /channels/{channelId}/typing. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /channels/{channelId}/typing. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -829,7 +901,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /channels/{threadId}/thread-members/@me. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /channels/{threadId}/thread-members/@me. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -843,7 +915,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{threadId}/thread-members/@me. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{threadId}/thread-members/@me. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -857,7 +929,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /channels/{threadId}/thread-members/{userId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PUT /channels/{threadId}/thread-members/{userId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -871,7 +943,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{threadId}/thread-members/{userId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /channels/{threadId}/thread-members/{userId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -889,7 +961,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -902,7 +974,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/prune. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/prune. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -918,7 +990,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on GET /guilds/{guildId}/prune. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on GET /guilds/{guildId}/prune. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -931,7 +1003,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /users/@me/guilds/{guildId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /users/@me/guilds/{guildId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -944,7 +1016,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /channels/{channelId}/webhooks. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /channels/{channelId}/webhooks. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -963,7 +1035,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /webhooks/{webhookId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /webhooks/{webhookId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -976,7 +1048,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /webhooks/{webhookId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /webhooks/{webhookId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -989,7 +1061,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/emojis. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/emojis. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1002,7 +1074,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/emojis/{emojiId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/emojis/{emojiId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1015,7 +1087,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/emojis/{emojiId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/emojis/{emojiId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -1028,7 +1100,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /channels/{channelId}/invites. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /channels/{channelId}/invites. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1049,7 +1121,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /users/@me. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /users/@me. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1067,7 +1139,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /webhooks/{webhookId}/***/messages/{messageId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /webhooks/{webhookId}/***/messages/{messageId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1080,7 +1152,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /webhooks/{webhookId}/***/messages/{messageId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /webhooks/{webhookId}/***/messages/{messageId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -1096,7 +1168,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/stickers. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/stickers. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1109,7 +1181,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/stickers/{stickerId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/stickers/{stickerId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1122,7 +1194,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/stickers/{stickerId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/stickers/{stickerId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -1138,7 +1210,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/auto-moderation/rules. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/auto-moderation/rules. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1151,7 +1223,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/auto-moderation/rules/{ruleId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/auto-moderation/rules/{ruleId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1164,7 +1236,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/auto-moderation/rules/{ruleId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/auto-moderation/rules/{ruleId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -1177,7 +1249,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /stage-instances. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /stage-instances. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1190,7 +1262,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /stage-instances/{channelId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /stage-instances/{channelId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1203,7 +1275,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /stage-instances/{channelId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /stage-instances/{channelId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }
@@ -1216,7 +1288,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/scheduled-events. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on POST /guilds/{guildId}/scheduled-events. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1229,7 +1301,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/scheduled-events/{eventId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on PATCH /guilds/{guildId}/scheduled-events/{eventId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
         await using Stream s = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -1242,7 +1314,7 @@ internal sealed class RestClient : IDisposable
         if (!res.IsSuccessStatusCode)
         {
             string? body = await TryReadErrorBodyAsync(res, ct).ConfigureAwait(false);
-            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/scheduled-events/{eventId}. Body: {body}");
+            _logger.Log(LogLevel.Error, $"HTTP {((int)res.StatusCode)} on DELETE /guilds/{guildId}/scheduled-events/{eventId}. Body: {LogText.Body(body)}");
         }
         res.EnsureSuccessStatusCode();
     }

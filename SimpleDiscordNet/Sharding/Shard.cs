@@ -1,7 +1,7 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using SimpleDiscordNet.Gateway;
+using SimpleDiscordNet.Core;
 using SimpleDiscordNet.Logging;
 
 namespace SimpleDiscordNet.Sharding;
@@ -12,60 +12,70 @@ namespace SimpleDiscordNet.Sharding;
 /// </summary>
 internal sealed class Shard : IDisposable
 {
+    private static readonly TimeSpan MetricsInterval = TimeSpan.FromSeconds(1);
+
     private readonly int _shardId;
     private readonly int _totalShards;
-    private readonly string _token;
-    private readonly DiscordIntents _intents;
-    private readonly JsonSerializerOptions _json;
     private readonly NativeLogger _logger;
     private readonly GatewayClient _gateway;
-    private readonly ConcurrentDictionary<string, bool> _guilds = new();
+    private readonly CancellationTokenSource _metricsCts = new();
 
     private volatile ShardStatus _status = ShardStatus.Disconnected;
-    private volatile int _latency;
     private volatile int _eventsPerSecond;
     private volatile int _commandsPerSecond;
+    private readonly bool _ownsGateway;
     private volatile bool _disposed;
-
-    private readonly Stopwatch _eventCounter = Stopwatch.StartNew();
-    private int _eventCount;
-    private int _commandCount;
 
     private EventHandler? _onConnected;
     private EventHandler? _onSessionResumed;
     private EventHandler<Exception?>? _onDisconnected;
-    private CancellationTokenSource? _metricsCts;
 
     /// <summary>
     /// Creates a new shard wrapper.
     /// Example: new Shard(0, 4, token, intents, json, logger)
     /// </summary>
-    public Shard(int shardId, int totalShards, string token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null, Func<int, CancellationToken, Task>? identifyGate = null, Uri? gatewayUri = null, bool useProxy = true)
+    public Shard(int shardId, int totalShards, ProtectedToken token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null, Func<int, CancellationToken, Task>? identifyGate = null, DiscordAddresses? addresses = null, bool rawMode = false)
     {
         _shardId = shardId;
         _totalShards = totalShards;
-        _token = token;
-        _intents = intents;
-        _json = json;
         _logger = logger;
-        _gateway = new GatewayClient(token, intents, json, shardId, totalShards, gatewayDebugLog, gatewayUri, identifyGate, useProxy);
+        addresses ??= DiscordAddresses.Default;
+        _gateway = new GatewayClient(token, intents, json, shardId, totalShards, gatewayDebugLog, addresses.Gateway, identifyGate, followResumeUrl: !addresses.CustomGateway, rawMode: rawMode, useProxy: addresses.UseProxy);
+        _ownsGateway = true;
 
         WireEvents();
+        _ = RunMetricsLoopAsync(_metricsCts.Token);
+    }
+
+    /// <summary>
+    /// Tracks a gateway connection created elsewhere: the bot's single, unsharded gateway, shown as shard 0 of 1.
+    /// Dispose stops the tracking and leaves the gateway to its owner.
+    /// </summary>
+    public Shard(GatewayClient gateway, int shardId, int totalShards, NativeLogger logger)
+    {
+        _shardId = shardId;
+        _totalShards = totalShards;
+        _logger = logger;
+        _gateway = gateway;
+        _ownsGateway = false;
+
+        WireEvents();
+        _ = RunMetricsLoopAsync(_metricsCts.Token);
     }
 
     public int Id => _shardId;
     public int Total => _totalShards;
     public ShardStatus Status => _status;
-    public int Latency => _latency;
-    public int GuildCount => _guilds.Count;
+    public int Latency => _gateway.LatencyMs;
+    public int GuildCount => _gateway.GuildCount;
     public int EventsPerSecond => _eventsPerSecond;
     public int CommandsPerSecond => _commandsPerSecond;
-    public IReadOnlyList<string> GuildIds => _guilds.Keys.ToArray();
+    public IReadOnlyList<ulong> GuildIds => _gateway.GetGuildIds();
     public GatewayClient Gateway => _gateway;
 
     /// <summary>
-    /// Connects this shard to Discord's gateway.
-    /// Automatically includes shard info [shard_id, total_shards] in IDENTIFY payload.
+    /// Opens this shard's connection. The shard reports Connected while it logs in, and Ready once
+    /// Discord sends READY. Automatically includes shard info [shard_id, total_shards] in IDENTIFY.
     /// </summary>
     public async Task ConnectAsync(CancellationToken ct)
     {
@@ -75,7 +85,10 @@ internal sealed class Shard : IDisposable
         try
         {
             await _gateway.ConnectAsync(ct).ConfigureAwait(false);
-            _status = ShardStatus.Connected;
+
+            // READY can arrive before this line runs, and must not be overwritten
+            if (_status == ShardStatus.Connecting)
+                _status = ShardStatus.Connected;
         }
         catch (Exception ex)
         {
@@ -86,57 +99,13 @@ internal sealed class Shard : IDisposable
     }
 
     /// <summary>
-    /// Disconnects this shard from Discord's gateway.
+    /// Closes this shard's connection cleanly, so Discord ends the session at once.
     /// </summary>
     public async Task DisconnectAsync()
     {
-        _status = ShardStatus.Disconnected;
         _logger.Log(LogLevel.Information, $"Shard {_shardId}/{_totalShards}: Disconnecting");
         await _gateway.DisconnectAsync().ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Registers a guild with this shard.
-    /// Called when GUILD_CREATE is received.
-    /// </summary>
-    public void AddGuild(string guildId)
-    {
-        _guilds.TryAdd(guildId, true);
-    }
-
-    /// <summary>
-    /// Unregisters a guild from this shard.
-    /// Called when GUILD_DELETE is received.
-    /// </summary>
-    public void RemoveGuild(string guildId)
-    {
-        _guilds.TryRemove(guildId, out _);
-    }
-
-    /// <summary>
-    /// Increments event counter for metrics.
-    /// Called on every gateway event.
-    /// </summary>
-    public void IncrementEventCount()
-    {
-        Interlocked.Increment(ref _eventCount);
-    }
-
-    /// <summary>
-    /// Increments command counter for metrics.
-    /// Called on every command invocation.
-    /// </summary>
-    public void IncrementCommandCount()
-    {
-        Interlocked.Increment(ref _commandCount);
-    }
-
-    /// <summary>
-    /// Updates latency from heartbeat ack.
-    /// </summary>
-    public void UpdateLatency(int latencyMs)
-    {
-        _latency = latencyMs;
+        _status = ShardStatus.Disconnected;
     }
 
     /// <summary>
@@ -149,9 +118,9 @@ internal sealed class Shard : IDisposable
             Id = _shardId,
             Total = _totalShards,
             Status = _status,
-            GuildCount = _guilds.Count,
-            Latency = _latency,
-            GuildIds = _guilds.Keys.ToArray(),
+            GuildCount = _gateway.GuildCount,
+            Latency = _gateway.LatencyMs,
+            GuildIds = _gateway.GetGuildIds(),
             EventsPerSecond = _eventsPerSecond,
             CommandsPerSecond = _commandsPerSecond,
             HostUrl = hostUrl
@@ -160,54 +129,72 @@ internal sealed class Shard : IDisposable
 
     private void WireEvents()
     {
+        // The gateway raises Connected on READY, which is when the shard can be used
         _onConnected = (_, _) =>
         {
-            _status = ShardStatus.Connected;
-            _logger.Log(LogLevel.Information, $"Shard {_shardId}/{_totalShards}: Connected");
+            _status = ShardStatus.Ready;
+            _logger.Log(LogLevel.Information, $"Shard {_shardId}/{_totalShards}: Ready");
         };
         _gateway.Connected += _onConnected;
 
         _onSessionResumed = (_, _) =>
         {
-            _status = ShardStatus.Connected;
+            _status = ShardStatus.Ready;
             _logger.Log(LogLevel.Information, $"Shard {_shardId}/{_totalShards}: Session resumed");
         };
         _gateway.SessionResumed += _onSessionResumed;
 
         _onDisconnected = (_, ex) =>
         {
-            _status = ex == null ? ShardStatus.Disconnected : ShardStatus.Reconnecting;
-            _logger.Log(LogLevel.Warning, $"Shard {_shardId}/{_totalShards}: Disconnected", ex);
+            // The gateway says whether it will try again. A reconnect Discord asks for (op 7) has no exception.
+            // When it won't, no exception means a clean disconnect, and an exception means a close code that
+            // must not be retried, such as 4004 (bad token) or 4011 (sharding required).
+            ShardStatus status = _gateway.WillReconnect ? ShardStatus.Reconnecting
+                : ex is null ? ShardStatus.Disconnected
+                : ShardStatus.Failed;
+            _status = status;
+
+            if (status == ShardStatus.Failed)
+                _logger.Log(LogLevel.Error, $"Shard {_shardId}/{_totalShards}: Stopped and will not reconnect", ex);
+            else
+                _logger.Log(LogLevel.Warning, $"Shard {_shardId}/{_totalShards}: Disconnected", ex);
         };
         _gateway.Disconnected += _onDisconnected;
+    }
 
-        _metricsCts = new CancellationTokenSource();
-        CancellationToken ct = _metricsCts.Token;
-        _ = Task.Run(async () =>
+    /// <summary>
+    /// Turns the gateway's running totals into per-second rates. It runs for the shard's whole life,
+    /// so the rates keep updating across disconnects and reconnects.
+    /// </summary>
+    private async Task RunMetricsLoopAsync(CancellationToken ct)
+    {
+        long lastEvents = _gateway.DispatchCount;
+        long lastCommands = _gateway.InteractionCount;
+        long lastTick = Stopwatch.GetTimestamp();
+
+        try
         {
-            while (!ct.IsCancellationRequested)
+            using PeriodicTimer timer = new(MetricsInterval);
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
-                ShardStatus status = _status;
-                if (status == ShardStatus.Disconnected || status == ShardStatus.Failed)
-                    break;
+                long events = _gateway.DispatchCount;
+                long commands = _gateway.InteractionCount;
+                double seconds = Stopwatch.GetElapsedTime(lastTick).TotalSeconds;
+                lastTick = Stopwatch.GetTimestamp();
 
-                try
+                if (seconds > 0)
                 {
-                    await Task.Delay(1000, ct).ConfigureAwait(false);
+                    _eventsPerSecond = (int)Math.Round((events - lastEvents) / seconds);
+                    _commandsPerSecond = (int)Math.Round((commands - lastCommands) / seconds);
                 }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-
-                if (_eventCounter.ElapsedMilliseconds >= 1000)
-                {
-                    _eventsPerSecond = Interlocked.Exchange(ref _eventCount, 0);
-                    _commandsPerSecond = Interlocked.Exchange(ref _commandCount, 0);
-                    _eventCounter.Restart();
-                }
+                lastEvents = events;
+                lastCommands = commands;
             }
-        }, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // Shard disposed
+        }
     }
 
     public void Dispose()
@@ -215,15 +202,16 @@ internal sealed class Shard : IDisposable
         if (_disposed) return;
         _disposed = true;
 
-        _metricsCts?.Cancel();
+        _metricsCts.Cancel();
         if (_onConnected != null)
             _gateway.Connected -= _onConnected;
         if (_onSessionResumed != null)
             _gateway.SessionResumed -= _onSessionResumed;
         if (_onDisconnected != null)
             _gateway.Disconnected -= _onDisconnected;
-        _metricsCts?.Dispose();
-        _gateway?.Dispose();
-        _guilds.Clear();
+        _metricsCts.Dispose();
+        if (_ownsGateway)
+            _gateway.Dispose();
+        _status = ShardStatus.Disconnected;
     }
 }

@@ -162,6 +162,9 @@ A large release: new attribute-based features, plus reliability fixes across the
 - **Permissions** - `PermissionFlags` now includes `PinMessages`, `SendPolls`, `CreateEvents`, `CreateGuildExpressions`, `BypassSlowmode`, `UseExternalApps` and more.
 - **Events** - `ChannelPinsUpdated`, `ThreadMemberUpdated`, `ThreadMembersUpdated`, `ThreadListSynced` and `GatewayRateLimited`.
 - **Hidden channels** - `DiscordChannel.IsObfuscated` detects channels Discord hides from the bot.
+- **Shard information** - `bot.Shards` and `bot.GetShard(id)` give the bot's owner each shard's status, guild count, latency and event rates. Handlers see shard data only through a `[ShardContext] ShardInfo?` parameter, and only what the owner shares for that server with `bot.ShareShardData` (nothing by default).
+- **Bulk delete any number** - `BulkDeleteMessagesAsync` takes any number of IDs, sends them in batches of 100, and returns a `BulkDeleteResult` that lists the messages too old to bulk delete.
+- **Channel order** - `ModifyChannelPositionsAsync` moves several channels in one request.
 
 **Upgrade notes**
 
@@ -183,7 +186,9 @@ A large release: new attribute-based features, plus reliability fixes across the
 - **`GuildRemoved`** no longer fires when a guild is only temporarily unavailable during an outage.
 - **Gateway debug output** from `WithGatewayDebug()` now goes through the logger at Debug level rather than the console.
 - **Packaging** - The project no longer builds a package on every build. Use `dotnet pack`.
-- **Distributed sharding** - All nodes must upgrade together, because cluster traffic now requires a secret derived from the bot token. This mode is experimental, and there's no automatic coordinator failover.
+- **Cached lookups return `ValueTask`** - `GetGuildAsync`, `GetGuildChannelsAsync`, `GetGuildRolesAsync`, `GetMemberAsync`, `GetGuildMemberAsync`, `GetUserAsync` and `GetChannelAsync` return `ValueTask<T>`, so a cached answer allocates nothing. `await` them as before. Await each result once only; to pass one to `Task.WhenAll`, call `.AsTask()` first. Custom `IDiscordBot` and `IDiscordContextOperations` implementations need updating.
+- **Bulk calls sent in batches** - If a later batch of `BulkBanAsync` or `BulkDeleteMessagesAsync` fails, a `BulkOperationException<TResult>` now says what earlier batches did and which IDs weren't sent. A failed first batch throws its error as before. `BulkDeleteMessagesAsync` now returns a `BulkDeleteResult`, so custom `IDiscordBot` implementations need updating.
+- **Distributed sharding** - Rebuilt so a shard never runs on two workers at once, and all nodes must upgrade together. Cluster traffic is signed with a key derived from the bot token, and requests over 30 seconds old or already seen are refused. Workers hold a lease on their shards and stop them if no coordinator renews it for 30 seconds. If the coordinator is lost and more than half of the cluster agrees it is gone, a worker takes over until it is back, so workers must be able to reach each other. A new cluster starts its shards 50 seconds after the coordinator starts. When a shard stops on a worker, its guilds leave that worker's cache. The machines' clocks must agree to within 30 seconds. `WithDistributedCoordinator(listenUrl, isOriginalCoordinator)` and `DiscordBotOptions.IsOriginalCoordinator` are obsolete. This mode is still experimental.
 
 **Entities and caching**
 

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using SimpleDiscordNet.Gateway;
+using SimpleDiscordNet.Core;
 using SimpleDiscordNet.Logging;
 using SimpleDiscordNet.Events;
 using SimpleDiscordNet.Models;
@@ -10,17 +11,15 @@ namespace SimpleDiscordNet.Sharding;
 /// <summary>
 /// Manages lifecycle of all local shards in both SingleProcess and Distributed modes.
 /// Handles connection, reconnection, and metrics collection for shards running on this machine.
-/// Example: var manager = new ShardManager(token, intents, json, 0, 4); // Shard 0 of 4
+/// Example: var manager = new ShardManager(token, intents, json, logger); await manager.StartShardAsync(0, 4, ct); // Shard 0 of 4
 /// </summary>
-internal sealed class ShardManager : IDisposable
+internal sealed class ShardManager : IShardHost, IDisposable
 {
-    private readonly string _token;
+    private readonly ProtectedToken _token;
     private readonly DiscordIntents _intents;
     private readonly JsonSerializerOptions _json;
     private readonly NativeLogger _logger;
     private readonly Action<string>? _gatewayDebugLog;
-    private readonly Uri? _gatewayUri;
-    private readonly bool _useProxy;
     private readonly ConcurrentDictionary<int, Shard> _shards = new();
     private volatile IdentifyRateLimiter _identifyLimiter = new(maxConcurrency: 1);
     private volatile bool _disposed;
@@ -30,15 +29,28 @@ internal sealed class ShardManager : IDisposable
     /// </summary>
     public event Action<Shard>? ShardCreated;
 
-    public ShardManager(string token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null, Uri? gatewayUri = null, bool useProxy = true)
+    /// <summary>
+    /// Raised after a shard stops and is removed, including one that failed to start.
+    /// </summary>
+    public event Action<Shard>? ShardStopped;
+
+    /// <summary>
+    /// The address other nodes reach this process at, shown in <see cref="ShardInfo.HostUrl"/>. Set for distributed workers.
+    /// </summary>
+    public string? HostUrl { get; set; }
+
+    private readonly DiscordAddresses _addresses;
+    private readonly bool _rawMode;
+
+    public ShardManager(ProtectedToken token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null, DiscordAddresses? addresses = null, bool rawMode = false)
     {
+        _rawMode = rawMode;
+        _addresses = addresses ?? DiscordAddresses.Default;
         _token = token;
         _intents = intents;
         _json = json;
         _logger = logger;
         _gatewayDebugLog = gatewayDebugLog;
-        _gatewayUri = gatewayUri;
-        _useProxy = useProxy;
     }
 
     /// <summary>
@@ -46,7 +58,11 @@ internal sealed class ShardManager : IDisposable
     /// </summary>
     public void SetMaxConcurrency(int maxConcurrency)
     {
-        _identifyLimiter = new IdentifyRateLimiter(maxConcurrency);
+        IdentifyRateLimiter current = _identifyLimiter;
+        if (current.MaxConcurrency == Math.Max(1, maxConcurrency)) return;
+
+        // Identifies already sent through the old limiter still count toward Discord's 5 second window
+        _identifyLimiter = new IdentifyRateLimiter(maxConcurrency, notBefore: current.LatestNextIdentify);
     }
 
     /// <summary>
@@ -57,11 +73,19 @@ internal sealed class ShardManager : IDisposable
     {
         if (_disposed) throw new ObjectDisposedException(nameof(ShardManager));
 
-        var shard = new Shard(shardId, totalShards, _token, _intents, _json, _logger, _gatewayDebugLog, (id, token) => _identifyLimiter.WaitAsync(id, token), _gatewayUri, _useProxy);
+        var shard = new Shard(shardId, totalShards, _token, _intents, _json, _logger, _gatewayDebugLog, (id, token) => _identifyLimiter.WaitAsync(id, token), _addresses, _rawMode);
         if (!_shards.TryAdd(shardId, shard))
         {
             shard.Dispose();
             throw new InvalidOperationException($"Shard {shardId} is already running");
+        }
+
+        // Dispose may have run between the check above and the add, and would have missed this shard
+        if (_disposed)
+        {
+            _shards.TryRemove(KeyValuePair.Create(shardId, shard));
+            shard.Dispose();
+            throw new ObjectDisposedException(nameof(ShardManager));
         }
 
         try
@@ -73,11 +97,15 @@ internal sealed class ShardManager : IDisposable
         }
         catch
         {
-            _shards.TryRemove(shardId, out _);
+            // Only this instance: if it was stopped while connecting, a new one may have the same ID by now
+            _shards.TryRemove(KeyValuePair.Create(shardId, shard));
             shard.Dispose();
+            RaiseStopped(shard);
             throw;
         }
     }
+
+    Task IShardHost.StartAsync(int shardId, int totalShards, CancellationToken ct) => StartShardAsync(shardId, totalShards, ct);
 
     /// <summary>
     /// Stops and removes a shard by ID.
@@ -99,8 +127,30 @@ internal sealed class ShardManager : IDisposable
             finally
             {
                 shard.Dispose();
+                RaiseStopped(shard);
             }
         }
+    }
+
+    private void RaiseStopped(Shard shard)
+    {
+        try
+        {
+            ShardStopped?.Invoke(shard);
+        }
+        catch (Exception ex)
+        {
+            _logger.Log(LogLevel.Error, $"ShardStopped handler failed for shard {shard.Id}: {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>
+    /// Closes every shard's connection cleanly, all at once, and removes them.
+    /// Discord ends each session immediately instead of waiting for the heartbeat to time out.
+    /// </summary>
+    public Task StopAllAsync()
+    {
+        return Task.WhenAll(_shards.Keys.ToArray().Select(StopShardAsync));
     }
 
     /// <summary>
@@ -114,18 +164,19 @@ internal sealed class ShardManager : IDisposable
     }
 
     /// <summary>
+    /// Gets a snapshot of one shard, or null if it isn't running here.
+    /// </summary>
+    public ShardInfo? GetShardInfo(int shardId) => GetShard(shardId)?.ToInfo(HostUrl);
+
+    /// <summary>
     /// Gets information about all running shards.
     /// Example: var infos = manager.GetAllShardInfos(); // Returns ShardInfo array
     /// </summary>
     public ShardInfo[] GetAllShardInfos()
     {
-        ShardInfo[] result = new ShardInfo[_shards.Count];
-        int i = 0;
-        foreach (KeyValuePair<int, Shard> kvp in _shards)
-        {
-            result[i++] = kvp.Value.ToInfo();
-        }
-        return result;
+        // Values is a snapshot, so shards starting or stopping meanwhile can't break the copy
+        string? hostUrl = HostUrl;
+        return _shards.Values.Select(s => s.ToInfo(hostUrl)).OrderBy(static s => s.Id).ToArray();
     }
 
     /// <summary>

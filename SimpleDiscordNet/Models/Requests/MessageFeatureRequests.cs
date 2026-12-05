@@ -59,3 +59,17 @@ internal sealed class ApplicationEmojiListResponse
 {
     public DiscordEmoji[] items { get; set; } = [];
 }
+
+internal sealed class ChannelPositionRequest
+{
+    public required string id { get; init; }
+    public int? position { get; init; }
+    public bool? lock_permissions { get; init; }
+    public string? parent_id { get; init; }
+}
+
+internal sealed class RolePositionRequest
+{
+    public required string id { get; init; }
+    public int position { get; init; }
+}

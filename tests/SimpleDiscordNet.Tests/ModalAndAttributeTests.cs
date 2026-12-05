@@ -61,11 +61,11 @@ public sealed class AttributeTestCommands
     [ModalHandler]
     public static void OnPicker(PickerForm form) => LastPicker = form;
 
-    [GuildOnly]
-    [SlashCommand("server-only", "Only in servers")]
+    [Global]
+    [SlashCommand("server-only", "Global, only in servers")]
     public Task ServerOnlyAsync(InteractionContext ctx) => Task.CompletedTask;
 
-    [AllowInDMs]
+    [Global(AllowDMs = true)]
     [SlashCommand("dms-too", "Also in DMs")]
     public Task DmsTooAsync(InteractionContext ctx) => Task.CompletedTask;
 
@@ -81,7 +81,7 @@ public sealed class AttributeTestCommands
     public Task ShowInfoAsync(InteractionContext ctx) => Task.CompletedTask;
 }
 
-[GuildOnly]
+[Global]
 [Localized("de", "verwaltung", "Verwaltung")]
 [SlashCommandGroup("admin-tools", "Admin tools")]
 public sealed class GroupedAttributeCommands
@@ -99,27 +99,31 @@ public class CommandAttributeTests
     private static ApplicationCommandDefinition Definition(string name) => Manifest.Definitions.Single(d => d.name == name);
 
     [Fact]
-    public void Commands_without_an_attribute_leave_availability_to_Discord()
+    public void Commands_are_kept_out_of_DMs_and_follow_the_startup_setting_by_default()
     {
-        Assert.Null(Definition("numbers").contexts);
+        Assert.Equal([0], Definition("numbers").contexts!);
         Assert.Null(Definition("numbers").integration_types);
+        Assert.False(Definition("numbers").Global);
     }
 
     [Fact]
-    public void GuildOnly_limits_the_command_to_servers()
+    public void Global_makes_a_command_global_still_without_DMs()
     {
+        Assert.True(Definition("server-only").Global);
         Assert.Equal([0], Definition("server-only").contexts!);
     }
 
     [Fact]
-    public void AllowInDMs_adds_bot_DMs()
+    public void Global_with_AllowDMs_adds_bot_DMs()
     {
+        Assert.True(Definition("dms-too").Global);
         Assert.Equal([0, 1], Definition("dms-too").contexts!);
     }
 
     [Fact]
-    public void UserInstallable_covers_every_install_and_context()
+    public void UserInstallable_covers_every_install_and_context_and_is_global()
     {
+        Assert.True(Definition("anywhere").Global);
         Assert.Equal([0, 1, 2], Definition("anywhere").contexts!);
         Assert.Equal([0, 1], Definition("anywhere").integration_types!);
     }
@@ -136,6 +140,7 @@ public class CommandAttributeTests
         ApplicationCommandDefinition group = Definition("admin-tools");
 
         Assert.Equal([0], group.contexts!);
+        Assert.True(group.Global);
         Assert.Equal("verwaltung", group.name_localizations!["de"]);
         Assert.Equal("Verwaltung", group.description_localizations!["de"]);
     }

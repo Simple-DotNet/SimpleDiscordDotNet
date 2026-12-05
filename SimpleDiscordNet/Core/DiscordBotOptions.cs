@@ -44,17 +44,10 @@ public sealed record DiscordBotOptions
     public bool AutoLoadFullGuildData { get; init; } = true;
 
     /// <summary>
-    /// When enabled, the bot will immediately synchronize all discovered slash commands
-    /// to the specified DevelopmentGuildIds on Start/StartAsync. This uses per-guild
-    /// commands (PUT /applications/{app}/guilds/{guild}/commands) which propagate
-    /// instantly and are ideal for development.
+    /// Where the bot registers its attribute commands: Global (the default) or PerServer. See
+    /// DiscordBot.Builder.WithCommandRegistration.
     /// </summary>
-    public bool DevelopmentMode { get; init; } = false;
-
-    /// <summary>
-    /// Guild ids that should receive immediate slash-command sync when DevelopmentMode is enabled.
-    /// </summary>
-    public List<string> DevelopmentGuildIds { get; init; } = [];
+    public Commands.CommandRegistration CommandRegistration { get; init; } = Commands.CommandRegistration.Global;
 
     /// <summary>
     /// Optional log sink to mirror internal logs to your application (e.g., to ILogger).
@@ -96,10 +89,10 @@ public sealed record DiscordBotOptions
     public string? WorkerId { get; init; }
 
     /// <summary>
-    /// For Distributed sharding, whether this instance is the original coordinator.
-    /// Set to true on the designated coordinator machine.
-    /// Example: IsOriginalCoordinator = true
+    /// No longer used. A coordinator process is always the cluster's original coordinator, and workers
+    /// start a temporary coordinator themselves when it is lost.
     /// </summary>
+    [Obsolete("No longer used. A coordinator process is always the original coordinator; workers take over automatically when it is lost.")]
     public bool IsOriginalCoordinator { get; init; } = false;
 
     /// <summary>
@@ -131,23 +124,55 @@ public sealed record DiscordBotOptions
     public bool EnableGatewayDebug { get; init; } = false;
 
     /// <summary>
-    /// REST API base URL, for a proxy or test server that speaks Discord's API. Defaults to https://discord.com/api/v10.
+    /// REST address to use instead of Discord, for a proxy, a host or a test server that speaks Discord's API. The full
+    /// prefix the routes follow, API version included; http:// or https://. Null (the default) uses
+    /// https://discord.com/api/v10. See DiscordBot.Builder.WithApiBaseUrl.
     /// Example: ApiBaseUrl = "https://bot.example.com/api/v10"
     /// </summary>
     public string? ApiBaseUrl { get; init; }
 
     /// <summary>
-    /// Gateway URL, for a proxy or test server that speaks Discord's gateway. Defaults to wss://gateway.discord.gg.
-    /// Distributed sharding still connects its shards to Discord's gateway.
+    /// Gateway address to use instead of Discord; ws:// or wss://. Reconnects come back here too. Null (the default)
+    /// uses wss://gateway.discord.gg. See DiscordBot.Builder.WithGatewayUrl.
     /// Example: GatewayUrl = "wss://bot.example.com/gateway"
     /// </summary>
     public string? GatewayUrl { get; init; }
 
-    /// <summary>
-    /// Whether REST and the gateway go through the system proxy (HttpClient.DefaultProxy). On by default.
-    /// Distributed sharding always uses the system proxy.
-    /// </summary>
+    /// <summary>Whether calls to Discord go through the system proxy (HttpClient.DefaultProxy). On by default. See DiscordBot.Builder.WithProxy.</summary>
     public bool UseProxy { get; init; } = true;
+
+    /// <summary>
+    /// With <see cref="ShardMode"/> SingleProcess, runs every shard in this process. <see cref="TotalShards"/>
+    /// sets the count; null uses the count Discord recommends at start. <see cref="ShardId"/> is ignored.
+    /// Default is false: SingleProcess with ShardId and TotalShards runs that one shard.
+    /// </summary>
+    public bool RunAllShards { get; init; }
+
+    /// <summary>
+    /// Raw mode: every dispatch arrives through bot.RawEventReceived, and typed events, command handlers,
+    /// the cache, preloads and DiscordContext are off. Default is false. See DiscordBot.Builder.WithRawMode.
+    /// </summary>
+    public bool RawMode { get; init; }
+
+    /// <summary>
+    /// When a server counts as heavy and what is done about it. Null uses the defaults. Change it while running with bot.Traffic.HeavyServers.
+    /// </summary>
+    public SimpleDiscordNet.Rest.HeavyServerSettings? HeavyServers { get; init; }
+
+    /// <summary>Default settings for channel message queues (bot.EnqueueMessage). Null uses the defaults.</summary>
+    public SimpleDiscordNet.Messaging.MessageQueueSettings? MessageQueue { get; init; }
+
+    /// <summary>Turns on the built-in host for client bots (bot.Hosting). Null leaves it off.</summary>
+    public SimpleDiscordNet.Hosting.ServerHostingOptions? ServerHosting { get; init; }
+
+    /// <summary>
+    /// Assemblies besides the app's own (the entry assembly) whose owner-only handlers ([OnRawEvent], [OnShardConnected]
+    /// and the rest) may run. See Builder.TrustAssembly.
+    /// </summary>
+    public IReadOnlyList<System.Reflection.Assembly>? TrustedAssemblies { get; init; }
+
+    /// <summary>The one Discord server this bot is for (builder.ForServer); null for every server it is in.</summary>
+    public ulong? Server { get; init; }
 
     /// <summary>
     /// Returns a description of these options without the bot token, so they are safe to log.

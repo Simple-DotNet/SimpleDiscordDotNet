@@ -24,6 +24,12 @@ internal sealed class EntityCache
     private readonly ConcurrentDictionary<ulong, DiscordRole> _rolesById = new();
     private SynchronizationContext? _synchronizationContext;
 
+    /// <summary>
+    /// True in raw mode: nothing is stored, every write is ignored and every lookup finds nothing.
+    /// Set once, before the bot starts.
+    /// </summary>
+    public bool Disabled { get; set; }
+
     public EntityCache()
     {
         _guilds = new ObservableConcurrentDictionary<ulong, DiscordGuild>();
@@ -100,6 +106,7 @@ internal sealed class EntityCache
 
     public void SetChannels(ulong guildId, IEnumerable<DiscordChannel> channels)
     {
+        if (Disabled) return;
         // Materialize first: the caller may pass this guild's live list, which is about to be replaced.
         DiscordChannel[] channelArray = channels.ToArray();
 
@@ -132,11 +139,13 @@ internal sealed class EntityCache
     /// </summary>
     public void UpsertDmChannel(DiscordChannel channel)
     {
+        if (Disabled) return;
         _channelsById[channel.Id] = channel;
     }
 
     public void SetMembers(ulong guildId, IEnumerable<DiscordMember> members)
     {
+        if (Disabled) return;
         DiscordMember[] memberArray = members.ToArray();
 
         if (_guilds.TryGetValue(guildId, out DiscordGuild? guild))
@@ -270,7 +279,7 @@ internal sealed class EntityCache
     public IReadOnlyList<DiscordGuild> SnapshotGuildsForShard(int shardId, int totalShards)
     {
         return _guilds.Values
-            .Where(g => ShardCalculator.CalculateShardId(g.Id.ToString(CultureInfo.InvariantCulture).AsSpan(), totalShards) == shardId)
+            .Where(g => ShardCalculator.CalculateShardId(g.Id, totalShards) == shardId)
             .OrderBy(g => g.Id)
             .ToArray();
     }
@@ -284,7 +293,7 @@ internal sealed class EntityCache
         List<DiscordChannel> list = new(1024);
         foreach ((ulong gid, DiscordGuild guild) in _guilds)
         {
-            if (ShardCalculator.CalculateShardId(gid.ToString(CultureInfo.InvariantCulture).AsSpan(), totalShards) != shardId)
+            if (ShardCalculator.CalculateShardId(gid, totalShards) != shardId)
                 continue;
 
             if (!_channelsByGuild.TryGetValue(gid, out ObservableConcurrentList<DiscordChannel>? chs)) continue;
@@ -307,7 +316,7 @@ internal sealed class EntityCache
         List<DiscordMember> list = new(2048);
         foreach ((ulong gid, DiscordGuild guild) in _guilds)
         {
-            if (ShardCalculator.CalculateShardId(gid.ToString(CultureInfo.InvariantCulture).AsSpan(), totalShards) != shardId)
+            if (ShardCalculator.CalculateShardId(gid, totalShards) != shardId)
                 continue;
 
             if (!_membersByGuild.TryGetValue(gid, out ObservableConcurrentList<DiscordMember>? members)) continue;
@@ -330,7 +339,7 @@ internal sealed class EntityCache
         List<DiscordRole> list = new(1024);
         foreach ((ulong gid, DiscordGuild guild) in _guilds)
         {
-            if (ShardCalculator.CalculateShardId(gid.ToString(CultureInfo.InvariantCulture).AsSpan(), totalShards) != shardId)
+            if (ShardCalculator.CalculateShardId(gid, totalShards) != shardId)
                 continue;
 
             DiscordRole[]? roles;
@@ -361,11 +370,28 @@ internal sealed class EntityCache
     }
 
     /// <summary>
+    /// Removes the guilds that belong to one shard, with their channels, members and roles.
+    /// Used when that shard's session resets, so the other shards keep their cached data.
+    /// Users stay, because they can also be members of guilds on other shards.
+    /// Example: cache.RemoveGuildsForShard(2, 4);
+    /// </summary>
+    public void RemoveGuildsForShard(int shardId, int totalShards)
+    {
+        if (Disabled) return;
+        foreach (ulong guildId in _guilds.Keys.ToArray())
+        {
+            if (ShardCalculator.CalculateShardId(guildId, totalShards) == shardId)
+                RemoveGuild(guildId);
+        }
+    }
+
+    /// <summary>
     /// Adds a guild or merges it into the cached instance, keeping references held by channels,
     /// members and roles valid. Returns the instance that is now in the cache.
     /// </summary>
     public DiscordGuild UpsertGuild(DiscordGuild guild)
     {
+        if (Disabled) return guild;
         DiscordGuild cached = guild;
         if (_guilds.TryGetValue(guild.Id, out DiscordGuild? existing) && !ReferenceEquals(existing, guild))
         {
@@ -401,6 +427,7 @@ internal sealed class EntityCache
 
     public void RemoveGuild(ulong guildId)
     {
+        if (Disabled) return;
         _guilds.TryRemove(guildId, out var guild);
         _channelsByGuild.TryRemove(guildId, out var oldChannels);
         _membersByGuild.TryRemove(guildId, out _);
@@ -430,6 +457,7 @@ internal sealed class EntityCache
 
     public void UpsertChannel(ulong guildId, DiscordChannel channel)
     {
+        if (Disabled) return;
         // Ensure channel has Guild property set
         if (channel.Guild?.Id != guildId && _guilds.TryGetValue(guildId, out DiscordGuild? guild))
         {
@@ -446,6 +474,7 @@ internal sealed class EntityCache
 
     public void RemoveChannel(ulong guildId, ulong channelId)
     {
+        if (Disabled) return;
         if (_channelsByGuild.TryGetValue(guildId, out ObservableConcurrentList<DiscordChannel>? list))
         {
             list.Remove(c => c.Id == channelId);
@@ -455,6 +484,7 @@ internal sealed class EntityCache
 
     public void UpsertMember(ulong guildId, DiscordMember member)
     {
+        if (Disabled) return;
         if (_guilds.TryGetValue(guildId, out DiscordGuild? guild))
         {
             member.Guild = guild;
@@ -485,6 +515,7 @@ internal sealed class EntityCache
     /// </summary>
     public void UpsertMembers(ulong guildId, IReadOnlyList<DiscordMember> members)
     {
+        if (Disabled) return;
         if (members.Count == 0) return;
 
         _guilds.TryGetValue(guildId, out DiscordGuild? guild);
@@ -527,6 +558,7 @@ internal sealed class EntityCache
 
     public void RemoveMember(ulong guildId, ulong userId)
     {
+        if (Disabled) return;
         if (_memberIndexByGuild.TryGetValue(guildId, out ConcurrentDictionary<ulong, DiscordMember>? index))
         {
             index.TryRemove(userId, out _);
@@ -538,6 +570,7 @@ internal sealed class EntityCache
 
     public void UpsertRole(ulong guildId, DiscordRole role)
     {
+        if (Disabled) return;
         if (!_guilds.TryGetValue(guildId, out DiscordGuild? guild)) return;
 
         DiscordRole roleWithGuild = role;
@@ -573,6 +606,7 @@ internal sealed class EntityCache
 
     public void UpsertUser(DiscordUser user)
     {
+        if (Disabled) return;
         // Preserve Bot field if it was already set and the new user doesn't have it
         if (_users.TryGetValue(user.Id, out DiscordUser? existing))
         {
@@ -587,6 +621,7 @@ internal sealed class EntityCache
 
     public void RemoveRole(ulong guildId, ulong roleId)
     {
+        if (Disabled) return;
         if (!_guilds.TryGetValue(guildId, out DiscordGuild guild)) return;
 
         lock (guild)
@@ -610,6 +645,7 @@ internal sealed class EntityCache
 
     public void SetEmojis(ulong guildId, DiscordEmoji[] emojis)
     {
+        if (Disabled) return;
         if (_guilds.TryGetValue(guildId, out DiscordGuild guild))
         {
             guild.Emojis = emojis;

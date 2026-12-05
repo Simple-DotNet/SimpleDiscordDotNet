@@ -45,6 +45,17 @@ Check("builder creates a bot", () =>
     using DiscordBot bot = DiscordBot.NewBuilder().WithToken("x").Build();
     return bot is not null;
 });
+Check("gateway bot reply", () =>
+{
+    var info = JsonSerializer.Deserialize<SimpleDiscordNet.Sharding.GatewayBotResponse>("""{"url":"wss://gateway.discord.gg","shards":3,"session_start_limit":{"total":1000,"remaining":990,"reset_after":5000,"max_concurrency":1}}""", json)!;
+    return info.Shards == 3 && info.SessionStartLimit!.Remaining == 990;
+});
+Check("all shards, raw mode and custom addresses build", () =>
+{
+    using DiscordBot bot = DiscordBot.NewBuilder().WithToken("x").WithShards().WithRawMode()
+        .WithRestAddress("https://proxy.example/api/v10").WithGatewayAddress("wss://proxy.example/gw").Build();
+    return bot.Shards.Count == 0;
+});
 Check("generated commands are registered", () =>
     GeneratedRegistry.Providers.Select(p => p.CreateManifest()).Any(m => m.Ungrouped.ContainsKey("hello") && m.Components.Count > 0));
 

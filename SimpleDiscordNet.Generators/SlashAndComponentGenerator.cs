@@ -30,8 +30,7 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
     private const string UserContextMenuAttr = "SimpleDiscordNet.Commands.UserContextMenuAttribute";
     private const string MessageContextMenuAttr = "SimpleDiscordNet.Commands.MessageContextMenuAttribute";
     private const string AutocompleteAttr = "SimpleDiscordNet.Commands.AutocompleteAttribute";
-    private const string GuildOnlyAttr = "SimpleDiscordNet.Commands.GuildOnlyAttribute";
-    private const string AllowInDmsAttr = "SimpleDiscordNet.Commands.AllowInDMsAttribute";
+    private const string GlobalAttr = "SimpleDiscordNet.Commands.GlobalAttribute";
     private const string UserInstallableAttr = "SimpleDiscordNet.Commands.UserInstallableAttribute";
     private const string LocalizedAttr = "SimpleDiscordNet.Commands.LocalizedAttribute";
     private const string ModalAttr = "SimpleDiscordNet.Commands.ModalAttribute";
@@ -44,9 +43,32 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
     private const string RequireRoleAttr = "SimpleDiscordNet.Commands.RequireRoleAttribute";
     private const string RequireBotPermissionsAttr = "SimpleDiscordNet.Commands.RequireBotPermissionsAttribute";
     private const string RequireOwnerAttr = "SimpleDiscordNet.Commands.RequireOwnerAttribute";
+    private const string RequireUserIdAttr = "SimpleDiscordNet.Commands.RequireUserIdAttribute";
+    private const string RequireUserListAttr = "SimpleDiscordNet.Commands.RequireUserListAttribute";
+    private const string ServerListAttr = "SimpleDiscordNet.Commands.ServerListAttribute";
+    private const string OwnerEventAttr = "SimpleDiscordNet.Commands.OwnerEventAttribute";
+    private const string DiscordBotType = "SimpleDiscordNet.DiscordBot";
+
+    /// <summary>For each owner-only event: the type and event whose data its handlers receive.</summary>
+    private static readonly Dictionary<string, (string Type, string Event)> OwnerEventSources = new()
+    {
+        ["RawEvent"] = (DiscordBotType, "RawEventReceived"),
+        ["ShardConnected"] = (DiscordBotType, "ShardConnected"),
+        ["ShardDisconnected"] = (DiscordBotType, "ShardDisconnected"),
+        ["ShardResumed"] = (DiscordBotType, "ShardResumed"),
+        ["SessionStartsLow"] = (DiscordBotType, "SessionStartsLow"),
+        ["StatisticsWarning"] = (DiscordBotType, "StatisticsWarning"),
+        ["ServerStageChanged"] = ("SimpleDiscordNet.Rest.TrafficControl", "StageChanged"),
+        ["MessageQueueStopped"] = (DiscordBotType, "MessageQueueStopped"),
+    };
     private const string DiscordEventsType = "SimpleDiscordNet.Events.DiscordEvents";
     private const string Checks = "global::SimpleDiscordNet.Commands.CommandChecks";
     private const string InteractionContextType = "SimpleDiscordNet.Commands.InteractionContext";
+    private const string ShardContextAttr = "SimpleDiscordNet.Sharding.ShardContextAttribute";
+    private const string ShardInfoType = "SimpleDiscordNet.Sharding.ShardInfo";
+
+    /// <summary>What generated code calls to fill a [ShardContext] parameter: only what the bot's owner shares, or null.</summary>
+    private const string ShardContextCode = "global::SimpleDiscordNet.Sharding.ShardContextBinder.Get(ctx)";
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
@@ -102,6 +124,14 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
                 {
                     var roles = ArrayArgument(attribute.ConstructorArguments[0]).Select(Lit);
                     found[name] = $"{Checks}.RequireRole(new string[] {{ {string.Join(", ", roles)} }}, {message})";
+                }
+                else if (name == RequireUserIdAttr && attribute.ConstructorArguments.Length >= 1)
+                {
+                    found[name] = $"{Checks}.RequireUserId({ServersCode(attribute.ConstructorArguments[0]) ?? "new ulong[0]"}, {message})";
+                }
+                else if (name == RequireUserListAttr && attribute.ConstructorArguments.Length >= 1)
+                {
+                    found[name] = $"{Checks}.RequireUserList({ListsCode(ArrayArgument(attribute.ConstructorArguments[0])) ?? "new string[0]"}, {message})";
                 }
                 else if (name == RequireBotPermissionsAttr && attribute.ConstructorArguments.Length >= 1)
                 {
@@ -311,6 +341,56 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
     private static bool? NamedBool(AttributeData attribute, string name)
         => attribute.NamedArguments.FirstOrDefault(a => a.Key == name).Value.Value is bool value ? value : null;
 
+    /// <summary>Code for an attribute's server list, or null when it is empty (every server).</summary>
+    private static string? ServersCode(TypedConstant constant)
+    {
+        if (constant.Kind != TypedConstantKind.Array || constant.Values.IsDefaultOrEmpty) return null;
+        var ids = constant.Values.Select(static v => Convert.ToUInt64(v.Value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture) + "UL");
+        return "new ulong[] { " + string.Join(", ", ids) + " }";
+    }
+
+    /// <summary>Code for named list names (new string[] { "a" }), or null when there are none.</summary>
+    private static string? ListsCode(IEnumerable<string> names)
+    {
+        var kept = names.Where(static n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return kept.Count == 0 ? null : "new string[] { " + string.Join(", ", kept.Select(Lit)) + " }";
+    }
+
+    /// <summary>Reads a [ServerList] attribute into the list of names.</summary>
+    private static void ReadServerList(AttributeData attribute, List<string> lists, ref string? message)
+    {
+        if (attribute.ConstructorArguments.Length >= 1) lists.AddRange(ArrayArgument(attribute.ConstructorArguments[0]));
+        if (attribute.NamedArguments.FirstOrDefault(a => a.Key == "Message").Value.Value is string text) message = text;
+    }
+
+    /// <summary>Where a command is registered and used, as set by [Global] and [UserInstallable] on a method or a class.</summary>
+    private sealed class Availability
+    {
+        public bool Marked;
+        public bool Global;
+        public bool AllowDMs;
+        public bool UserInstallable;
+
+        public void Read(AttributeData attribute, string? name)
+        {
+            if (name == GlobalAttr)
+            {
+                Marked = Global = true;
+                if (NamedBool(attribute, "AllowDMs") == true) AllowDMs = true;
+            }
+            else if (name == UserInstallableAttr)
+            {
+                Marked = Global = UserInstallable = true;
+            }
+        }
+
+        /// <summary>Discord's interaction contexts: 0 servers, 1 DMs with the bot, 2 private channels. Servers only by default.</summary>
+        public string Contexts => UserInstallable ? "0, 1, 2" : AllowDMs ? "0, 1" : "0";
+
+        /// <summary>Discord's installation contexts: 0 server install, 1 user install; null leaves the app's setting.</summary>
+        public string? IntegrationTypes => UserInstallable ? "0, 1" : null;
+    }
+
     private static string[] ArrayArgument(TypedConstant constant)
         => constant.Kind == TypedConstantKind.Array
             ? constant.Values.Select(static v => v.Value as string ?? string.Empty).ToArray()
@@ -464,31 +544,32 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
         bool isModalHandler = false;
         bool isErrorHandler = false;
         var eventNames = new List<string>();
+        var ownerEvents = new List<(string Kind, string? Filter)>();
         var problems = new List<(string Id, string Title, string Message)>();
-        string? contexts = null;
-        string? integrationTypes = null;
+        var methodAvailability = new Availability();
+        var classAvailability = new Availability();
         var localizations = new List<LocalizedText>();
         var groupLocalizations = new List<LocalizedText>();
-
-        void ReadAvailability(string? attributeName)
-        {
-            if (attributeName == GuildOnlyAttr) contexts = "0";
-            else if (attributeName == AllowInDmsAttr) contexts = "0, 1";
-            else if (attributeName == UserInstallableAttr)
-            {
-                contexts = "0, 1, 2";
-                integrationTypes = "0, 1";
-            }
-        }
+        var methodLists = new List<string>();
+        var classLists = new List<string>();
+        string? listMessage = null;
 
         foreach (var ad in ms.GetAttributes())
         {
             var name = ad.AttributeClass?.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat).TrimStart('g', 'l', 'o', 'b', 'a', 'l', ':');
-            ReadAvailability(name);
+            methodAvailability.Read(ad, name);
             if (ReadLocalized(ad) is { } localized) localizations.Add(localized);
+            if (name == ServerListAttr)
+                ReadServerList(ad, methodLists, ref listMessage);
 
             string? eventName = ReadEventName(ad);
-            if (eventName is not null)
+            if (ad.AttributeClass?.BaseType?.ToDisplayString() == OwnerEventAttr)
+            {
+                string kind = ad.AttributeClass.Name.Substring(2, ad.AttributeClass.Name.Length - 2 - "Attribute".Length);
+                string? filter = ad.ConstructorArguments.Length >= 1 ? ad.ConstructorArguments[0].Value as string : null;
+                ownerEvents.Add((kind, string.IsNullOrWhiteSpace(filter) ? null : filter));
+            }
+            else if (eventName is not null)
             {
                 eventNames.Add(eventName);
             }
@@ -567,7 +648,7 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             }
         }
 
-        if (!isSlash && !isComponent && contextMenuType is null && !isAutocomplete && eventNames.Count == 0 && !isErrorHandler) return null;
+        if (!isSlash && !isComponent && contextMenuType is null && !isAutocomplete && eventNames.Count == 0 && !isErrorHandler && ownerEvents.Count == 0) return null;
 
         // Group attributes on containing type
         string? groupName = null;
@@ -579,8 +660,14 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             foreach (var ad in ct.GetAttributes())
             {
                 var name = ad.AttributeClass?.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat).TrimStart('g', 'l', 'o', 'b', 'a', 'l', ':');
-                if (contexts is null) ReadAvailability(name);
+                classAvailability.Read(ad, name);
                 if (ReadLocalized(ad) is { } localized) groupLocalizations.Add(localized);
+                if (name == ServerListAttr)
+                {
+                    string? classMessage = null;
+                    ReadServerList(ad, classLists, ref classMessage);
+                    listMessage ??= classMessage;
+                }
 
                 if (name == SlashGroupAttr)
                 {
@@ -655,6 +742,40 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             }
         }
 
+        // Owner-only handlers take the bot, the event's data, both (in that order), or nothing
+        string ownerArguments = string.Empty;
+        foreach (var (kind, _) in ownerEvents)
+        {
+            string shown = $"{ms.ContainingType.Name}.{ms.Name}";
+            if (!OwnerEventSources.TryGetValue(kind, out var source))
+            {
+                problems.Add(("SDN016", "Unknown owner event", $"Method '{shown}' uses an owner-only event attribute this generator doesn't know ('{kind}')."));
+                continue;
+            }
+            var container = ctx.SemanticModel.Compilation.GetTypeByMetadataName(source.Type);
+            var symbol = container?.GetMembers(source.Event).OfType<IEventSymbol>().FirstOrDefault();
+            var expected = (symbol?.Type as INamedTypeSymbol)?.TypeArguments.FirstOrDefault();
+            var arguments = new List<string>();
+            bool fits = expected is not null && ms.Parameters.Length <= 2;
+            for (int i = 0; fits && i < ms.Parameters.Length; i++)
+            {
+                var type = WithoutNullable(ms.Parameters[i].Type);
+                if (i == 0 && type.ToDisplayString() == DiscordBotType) arguments.Add("_bot");
+                else if (i == ms.Parameters.Length - 1 && SymbolEqualityComparer.Default.Equals(type, WithoutNullable(expected!)))
+                    arguments.Add($"({expected!.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)})_o");
+                else fits = false;
+            }
+            if (!fits)
+            {
+                string wanted = expected?.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat) ?? "its event's data";
+                problems.Add(("SDN016", "Wrong owner event handler parameters", $"Method '{shown}' handles '{kind}', so it should take DiscordBot, {wanted}, both in that order, or nothing."));
+            }
+            else
+            {
+                ownerArguments = string.Join(", ", arguments);
+            }
+        }
+
         if (isErrorHandler && (ms.Parameters.Length != 2
             || ms.Parameters[0].Type.ToDisplayString().TrimEnd('?') != InteractionContextType
             || ms.Parameters[1].Type.ToDisplayString().TrimEnd('?') != "System.Exception"))
@@ -662,14 +783,65 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             problems.Add(("SDN012", "Wrong error handler parameters", $"Method '{ms.ContainingType.Name}.{ms.Name}' uses [OnCommandError], so it must take an InteractionContext and an Exception."));
         }
 
+        // [ShardContext] fills a ShardInfo? parameter of any interaction handler with what the bot's owner shares for
+        // the server, or null. It is the only way handler code sees shard data.
+        bool takesShardContext = isSlash || isComponent || contextMenuType is not null || isAutocomplete;
+        foreach (var parameter in ms.Parameters.Where(static p => p.GetAttributes().Any(static a => AttributeName(a) == ShardContextAttr)))
+        {
+            string shown = $"{ms.ContainingType.Name}.{ms.Name}";
+            if (!takesShardContext || eventNames.Count > 0 || isErrorHandler)
+            {
+                problems.Add(("SDN013", "[ShardContext] outside an interaction handler",
+                    $"Parameter '{parameter.Name}' of '{shown}' uses [ShardContext], which works on slash, menu, button, select, modal and autocomplete handlers."));
+            }
+            else if (WithoutNullable(parameter.Type).ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat).TrimStart('g', 'l', 'o', 'b', 'a', 'l', ':') != ShardInfoType)
+            {
+                problems.Add(("SDN013", "[ShardContext] needs a ShardInfo? parameter",
+                    $"Parameter '{parameter.Name}' of '{shown}' uses [ShardContext], so its type must be ShardInfo?."));
+            }
+            else if (parameter.Type.NullableAnnotation == NullableAnnotation.NotAnnotated)
+            {
+                problems.Add(("SDN013", "[ShardContext] parameter must be nullable",
+                    $"Parameter '{parameter.Name}' of '{shown}' uses [ShardContext], so declare it ShardInfo? : it is null unless the bot's owner shares shard data for the server."));
+            }
+        }
+
         // Parameters of a component handler bind to the named parts of its ID
+        // A modal handler's form is the first parameter (after the context and any [ShardContext]) whose class is marked [Modal]
+        string? modalFormType = null;
+        IParameterSymbol? formParameter = null;
+        if (isModalHandler)
+        {
+            formParameter = ms.Parameters.Skip(paramStartIndex).FirstOrDefault(static p => !p.GetAttributes().Any(static a => AttributeName(a) == ShardContextAttr));
+            var modal = formParameter?.Type.GetAttributes().FirstOrDefault(a => AttributeName(a) == ModalAttr);
+            if (formParameter is not null && modal is not null)
+            {
+                modalFormType = formParameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+                componentId = (modal.NamedArguments.FirstOrDefault(a => a.Key == "Id").Value.Value as string) ?? formParameter.Type.Name;
+            }
+        }
+
+        // Arguments after the context for component, modal and autocomplete handlers, in parameter order:
+        // [ShardContext] values, the modal form and the parts of a templated component ID
         var templateArguments = new List<string>();
         bool isTemplate = isComponent && !isModalHandler && componentId?.Contains('{') == true;
-        if (isTemplate)
+        if (isComponent || isAutocomplete)
         {
-            var names = TemplateNames(componentId!);
+            ICollection<string> names = isTemplate ? TemplateNames(componentId!) : new List<string>();
             foreach (var parameter in ms.Parameters.Skip(paramStartIndex))
             {
+                if (parameter.GetAttributes().Any(static a => AttributeName(a) == ShardContextAttr))
+                {
+                    templateArguments.Add(ShardContextCode);
+                    continue;
+                }
+                if (isModalHandler && SymbolEqualityComparer.Default.Equals(parameter, formParameter))
+                {
+                    if (modalFormType is not null) templateArguments.Add($"{ModalHelperName(modalFormType)}.Bind(ctx)");
+                    continue;
+                }
+                if (!isTemplate) continue;
+
                 string? code = names.Contains(parameter.Name) ? TemplateValueCode(parameter.Name, WithoutNullable(parameter.Type)) : null;
                 if (code is null)
                 {
@@ -681,27 +853,46 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             }
         }
 
-        // A modal handler's form is the parameter whose class is marked [Modal]
-        string? modalFormType = null;
-        if (isModalHandler)
-        {
-            var formParameter = ms.Parameters.Skip(paramStartIndex).FirstOrDefault();
-            var modal = formParameter?.Type.GetAttributes().FirstOrDefault(a => AttributeName(a) == ModalAttr);
-            if (formParameter is not null && modal is not null)
-            {
-                modalFormType = formParameter.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-                componentId = (modal.NamedArguments.FirstOrDefault(a => a.Key == "Id").Value.Value as string) ?? formParameter.Type.Name;
-            }
-        }
-
         // Parse command option parameters (for slash commands only)
         var options = new List<OptionParameter>();
         var unsupportedParameters = new List<string>();
+        if (contextMenuType is not null)
+        {
+            // A menu command takes only the context and [ShardContext] values
+            foreach (var param in ms.Parameters.Skip(paramStartIndex).Where(static p => p.GetAttributes().Any(static a => AttributeName(a) == ShardContextAttr)))
+            {
+                options.Add(new OptionParameter
+                {
+                    ParameterName = param.Name,
+                    OptionName = param.Name,
+                    TypeName = "ShardContext",
+                    ActualTypeName = "ShardInfo",
+                    IsNullable = true,
+                    IsShardContext = true
+                });
+            }
+        }
         if (isSlash)
         {
             for (int i = paramStartIndex; i < ms.Parameters.Length; i++)
             {
                 var param = ms.Parameters[i];
+
+                // A [ShardContext] parameter is filled from the interaction, and isn't a Discord option
+                if (param.GetAttributes().Any(static a => AttributeName(a) == ShardContextAttr))
+                {
+                    options.Add(new OptionParameter
+                    {
+                        ParameterName = param.Name,
+                        OptionName = param.Name,
+                        TypeName = "ShardContext",
+                        ActualTypeName = "ShardInfo",
+                        IsNullable = param.Type.NullableAnnotation == NullableAnnotation.Annotated,
+                        IsShardContext = true
+                    });
+                    continue;
+                }
+
                 var optAttr = param.GetAttributes().FirstOrDefault(a =>
                 {
                     var name = a.AttributeClass?.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat).TrimStart('g', 'l', 'o', 'b', 'a', 'l', ':');
@@ -891,6 +1082,22 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
 
         var (returnKind, replyKind) = ReadReturn(ms);
 
+        // A group is one command on Discord, so its server lists are set once, on the group class
+        bool groupedSlash = isSlash && groupName is not null;
+        if (groupedSlash && methodLists.Count > 0)
+            problems.Add(("SDN015", "Server list on a grouped command", $"Method '{ms.ContainingType.Name}.{ms.Name}' is in a [SlashCommandGroup], so put its server list on the group class instead."));
+        string? serverLists = ListsCode(groupedSlash || methodLists.Count == 0 ? classLists : methodLists);
+        var checks = ReadChecks(ms);
+        if (serverLists is not null && (isSlash || isComponent || contextMenuType is not null))
+            checks.Insert(0, $"{Checks}.InServerList({serverLists}, {Lit(listMessage)})");
+
+        // Likewise [Global] and [UserInstallable]: the group class decides; elsewhere the method's own wins over its class's
+        if (groupedSlash && methodAvailability.Marked)
+            problems.Add(("SDN014", "Global on a grouped command", $"Method '{ms.ContainingType.Name}.{ms.Name}' is in a [SlashCommandGroup], so put [Global] or [UserInstallable] on the group class instead."));
+        var availability = !groupedSlash && methodAvailability.Marked ? methodAvailability : classAvailability;
+        if (availability.Global && serverLists is not null && (isSlash || contextMenuType is not null))
+            problems.Add(("SDN017", "Global command with a server list", $"Method '{ms.ContainingType.Name}.{ms.Name}' is registered globally ([Global] or [UserInstallable]) and limited by [ServerList]; a global command is in every server, so use one or the other."));
+
         return new Candidate
         {
             Namespace = GetNamespace(ms.ContainingType),
@@ -907,6 +1114,8 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             SlashDescription = slashDescription,
             GroupName = groupName,
             GroupDescription = groupDescription,
+            Global = availability.Global,
+            ServerLists = serverLists,
             SubGroupName = subGroupName,
             SubGroupDescription = subGroupDescription,
             AutoDefer = autoDefer,
@@ -922,9 +1131,11 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             ReturnKind = returnKind,
             ReplyKind = replyKind,
             Location = ms.Locations.FirstOrDefault() ?? Location.None,
-            Checks = ReadChecks(ms),
+            Checks = checks,
             InjectedTypes = injectedTypes,
             EventNames = eventNames,
+            OwnerEvents = ownerEvents,
+            OwnerArguments = ownerArguments,
             EventTakesData = eventTakesData,
             IsErrorHandler = isErrorHandler,
             IsTemplate = isTemplate,
@@ -932,8 +1143,8 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             Problems = problems,
             IsModalHandler = isModalHandler,
             ModalFormType = modalFormType,
-            Contexts = contexts,
-            IntegrationTypes = integrationTypes,
+            Contexts = availability.Contexts,
+            IntegrationTypes = availability.IntegrationTypes,
             Localizations = localizations,
             GroupLocalizations = groupLocalizations
         };
@@ -993,6 +1204,14 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
         const string events = "global::SimpleDiscordNet.Commands.GeneratedEvents";
         string run = eventName == "Error" ? "RunErrorHandler" : "Run";
         return $"{events}.Subscribe(static () => global::SimpleDiscordNet.Events.DiscordEvents.{eventName} += (_, _e) => {events}.{run}(async () => {{ {CallCode(handler, call, allowReply: false)} }}));";
+    }
+
+    /// <summary>Registers an owner-only handler with the assembly it is compiled into; each bot decides whether it runs.</summary>
+    private static string OwnerHandlerCode(Candidate handler, string kind, string? filter)
+    {
+        string target = handler.IsStatic ? handler.ContainingType : $"__InstHolder_{SanitizeId(handler.ContainingType)}.Value";
+        string call = $"{target}.{handler.MethodName}({handler.OwnerArguments})";
+        return $"global::SimpleDiscordNet.Commands.OwnerEventRegistry.Register(typeof(__GeneratedProvider).Assembly, global::SimpleDiscordNet.Commands.OwnerEventKind.{kind}, {Lit(filter)}, static async (global::SimpleDiscordNet.DiscordBot _bot, object _o) => {{ {CallCode(handler, call, allowReply: false)} }});";
     }
 
     private static string ErrorHandlerCode(Candidate handler)
@@ -1073,9 +1292,14 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
         }
 
         var eventHandlers = candidates.Where(static c => c.EventNames.Count > 0 && c.Problems.Count == 0).ToList();
-        var commands = candidates.Where(c => c.IsSlash && !string.IsNullOrWhiteSpace(c.SlashName)).ToList();
-        var contextMenus = candidates.Where(c => c.ContextMenuType.HasValue && !string.IsNullOrWhiteSpace(c.SlashName)).ToList();
-        var components = candidates.Where(c => c.IsComponent && !string.IsNullOrWhiteSpace(c.ComponentId)).ToList();
+        var ownerHandlers = candidates.Where(static c => c.OwnerEvents.Count > 0 && c.Problems.Count == 0).ToList();
+
+        // A misplaced [ShardContext] is reported as SDN013 and its method isn't generated, so the compiler
+        // doesn't add confusing errors about the generated call
+        var usable = candidates.Where(static c => c.Problems.All(static p => p.Id != "SDN013")).ToList();
+        var commands = usable.Where(c => c.IsSlash && !string.IsNullOrWhiteSpace(c.SlashName)).ToList();
+        var contextMenus = usable.Where(c => c.ContextMenuType.HasValue && !string.IsNullOrWhiteSpace(c.SlashName)).ToList();
+        var components = usable.Where(c => c.IsComponent && !string.IsNullOrWhiteSpace(c.ComponentId)).ToList();
         var autocompletes = candidates.Where(c => c.IsAutocomplete && !string.IsNullOrWhiteSpace(c.AutocompleteCommandName) && !string.IsNullOrWhiteSpace(c.AutocompleteOptionName)).ToList();
 
         foreach (var c in candidates.Where(static c => c.UnsupportedParameters.Count > 0))
@@ -1156,6 +1380,8 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             defsBuilder.AppendLine("        type = 1,");
             var gdesc = !string.IsNullOrWhiteSpace(groupCandidate.GroupDescription) ? groupCandidate.GroupDescription!.Replace("\"", "\\\"") : "group";
             defsBuilder.AppendLine($"        description = \"{gdesc}\",");
+            if (groupCandidate.Global) defsBuilder.AppendLine("        Global = true,");
+            if (groupCandidate.ServerLists is not null) defsBuilder.AppendLine($"        ServerLists = {groupCandidate.ServerLists},");
 
             // Add default_member_permissions if any command under this top-level has RequiredPermissions
             var groupPerms = direct?.FirstOrDefault(c => c.RequiredPermissions.HasValue)?.RequiredPermissions
@@ -1166,9 +1392,7 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             }
 
             // Availability and translations belong to the top-level command, so one marked command sets them for the group
-            var allInGroup = (direct ?? Enumerable.Empty<Candidate>()).Concat(subGroups?.SelectMany(g => g.Value) ?? Enumerable.Empty<Candidate>()).ToList();
-            var groupAvailability = allInGroup.FirstOrDefault(static c => c.Contexts is not null);
-            string groupFields = BuildAvailabilityFields(groupAvailability?.Contexts, groupAvailability?.IntegrationTypes)
+            string groupFields = BuildAvailabilityFields(groupCandidate.Contexts, groupCandidate.IntegrationTypes)
                 + BuildLocalizationFields(groupCandidate.GroupLocalizations, normalizeNames: true, includeDescriptions: true);
             if (groupFields.Length > 0)
             {
@@ -1256,7 +1480,8 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             var optsArray = BuildOptionsArray(u.Options);
             var permsField = u.RequiredPermissions.HasValue ? $", default_member_permissions = \"{u.RequiredPermissions.Value.ToString(CultureInfo.InvariantCulture)}\"" : "";
             var extraFields = BuildAvailabilityFields(u.Contexts, u.IntegrationTypes) + BuildLocalizationFields(u.Localizations, normalizeNames: true, includeDescriptions: true);
-            defsBuilder.AppendLine($"    new global::SimpleDiscordNet.Models.ApplicationCommandDefinition {{ name = \"{u.SlashName}\", type = 1, description = \"{desc}\", options = {optsArray}{permsField}{extraFields} }},");
+            var serversField = (u.Global ? ", Global = true" : "") + (u.ServerLists is null ? "" : $", ServerLists = {u.ServerLists}");
+            defsBuilder.AppendLine($"    new global::SimpleDiscordNet.Models.ApplicationCommandDefinition {{ name = \"{u.SlashName}\", type = 1, description = \"{desc}\", options = {optsArray}{permsField}{extraFields}{serversField} }},");
         }
 
         // The command added by [assembly: GenerateHelp], unless the app already has one with that name
@@ -1270,7 +1495,7 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
                 helpName = requested;
                 helpTitle = help.NamedArguments.FirstOrDefault(a => a.Key == "Title").Value.Value as string ?? helpTitle;
                 string helpDescription = help.NamedArguments.FirstOrDefault(a => a.Key == "Description").Value.Value as string ?? "List the bot's commands";
-                defsBuilder.AppendLine($"    new global::SimpleDiscordNet.Models.ApplicationCommandDefinition {{ name = {Lit(helpName)}, type = 1, description = {Lit(helpDescription)} }},");
+                defsBuilder.AppendLine($"    new global::SimpleDiscordNet.Models.ApplicationCommandDefinition {{ name = {Lit(helpName)}, type = 1, description = {Lit(helpDescription)}, contexts = new int[] {{ 0 }} }},");
             }
         }
 
@@ -1285,7 +1510,8 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             // Discord requires an empty description for user and message commands
             var permsField = cm.RequiredPermissions.HasValue ? $", default_member_permissions = \"{cm.RequiredPermissions.Value.ToString(CultureInfo.InvariantCulture)}\"" : "";
             var extraFields = BuildAvailabilityFields(cm.Contexts, cm.IntegrationTypes) + BuildLocalizationFields(cm.Localizations, normalizeNames: false, includeDescriptions: false);
-            defsBuilder.AppendLine($"    new global::SimpleDiscordNet.Models.ApplicationCommandDefinition {{ name = \"{cm.SlashName}\", type = {cm.ContextMenuType.Value.ToString(CultureInfo.InvariantCulture)}, description = \"\"{permsField}{extraFields} }},");
+            var serversField = (cm.Global ? ", Global = true" : "") + (cm.ServerLists is null ? "" : $", ServerLists = {cm.ServerLists}");
+            defsBuilder.AppendLine($"    new global::SimpleDiscordNet.Models.ApplicationCommandDefinition {{ name = \"{cm.SlashName}\", type = {cm.ContextMenuType.Value.ToString(CultureInfo.InvariantCulture)}, description = \"\"{permsField}{extraFields}{serversField} }},");
         }
         defsBuilder.AppendLine("}");
 
@@ -1309,6 +1535,14 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
 
                 foreach (var opt in c.Options)
                 {
+                    if (opt.IsShardContext)
+                    {
+                        string shardVar = $"_param_{opt.ParameterName}";
+                        bindingCode.Append($"var {shardVar} = {ShardContextCode}; ");
+                        paramList.Add(shardVar);
+                        continue;
+                    }
+
                     string normalizedName = NormalizeName(opt.OptionName);
                     string varName = $"_param_{opt.ParameterName}";
                     string option = $"FindOption(_opts, \"{normalizedName}\")";
@@ -1537,7 +1771,7 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
             if (!c.IsStatic && instExpr is null) continue;
             var handlerArgs = new List<string>();
             if (c.HasContext) handlerArgs.Add("ctx");
-            if (c.ModalFormType is not null) handlerArgs.Add($"{ModalHelperName(c.ModalFormType)}.Bind(ctx)");
+            // The modal form, [ShardContext] values and ID parts, in parameter order
             handlerArgs.AddRange(c.TemplateArguments);
             string handlerTarget = c.IsStatic ? c.ContainingType : $"__InstHolder_{SanitizeId(c.ContainingType)}.Value";
             string handlerModifier = c.IsStatic ? "static " : string.Empty;
@@ -1559,7 +1793,7 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
                     ? $"{a.AutocompleteCommandName}:{a.SlashName}:{a.AutocompleteOptionName}"
                     : $"{a.AutocompleteCommandName}:{a.AutocompleteOptionName}";
             string autocompleteTarget = a.IsStatic ? a.ContainingType : $"__InstHolder_{SanitizeId(a.ContainingType)}.Value";
-            string autocompleteCall = $"{autocompleteTarget}.{a.MethodName}({(a.HasContext ? "ctx" : string.Empty)})";
+            string autocompleteCall = $"{autocompleteTarget}.{a.MethodName}({string.Join(", ", (a.HasContext ? new[] { "ctx" } : System.Array.Empty<string>()).Concat(a.TemplateArguments))})";
             string getChoices = a.ReturnKind == ReturnShape.AwaitableValue
                 ? $"var choices = await {autocompleteCall}.ConfigureAwait(false);"
                 : $"var choices = {autocompleteCall}; await global::System.Threading.Tasks.Task.CompletedTask;";
@@ -1625,6 +1859,13 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
                 sb.AppendLine($"            {EventHandlerCode(handler, eventName)}");
             }
         }
+        foreach (var handler in ownerHandlers.Where(static c => c.IsStatic || c.HasDefaultCtor))
+        {
+            foreach (var (kind, filter) in handler.OwnerEvents)
+            {
+                sb.AppendLine($"            {OwnerHandlerCode(handler, kind, filter)}");
+            }
+        }
         if (errorHandlers.FirstOrDefault(static c => c.Problems.Count == 0 && (c.IsStatic || c.HasDefaultCtor)) is { } errorHandler)
         {
             sb.AppendLine($"            {ErrorHandlerCode(errorHandler)}");
@@ -1685,8 +1926,10 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
         return sb.ToString();
     }
 
-    private static string BuildOptionsArray(List<OptionParameter> options)
+    private static string BuildOptionsArray(List<OptionParameter> allOptions)
     {
+        // [ShardContext] parameters are filled by the library and never sent to Discord
+        var options = allOptions.Where(static o => !o.IsShardContext).ToList();
         if (options.Count == 0) return "null";
 
         var sb = new StringBuilder();
@@ -1797,6 +2040,10 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
         public string? SlashDescription { get; set; }
         public string? GroupName { get; set; }
         public string? GroupDescription { get; set; }
+        /// <summary>True if [Global] or [UserInstallable] makes the command global whatever the bot's startup setting.</summary>
+        public bool Global { get; set; }
+        /// <summary>Code for the named server lists the command or handler is limited to (new string[] { ... }), or null.</summary>
+        public string? ServerLists { get; set; }
         public string? SubGroupName { get; set; }
         public string? SubGroupDescription { get; set; }
         public bool AutoDefer { get; set; }
@@ -1815,6 +2062,10 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
         public List<string> Checks { get; set; } = new List<string>();
         public List<string> InjectedTypes { get; set; } = new List<string>();
         public List<string> EventNames { get; set; } = new List<string>();
+        /// <summary>Owner-only events ([OnRawEvent] and the rest): the kind and, for raw events, the name filter.</summary>
+        public List<(string Kind, string? Filter)> OwnerEvents { get; set; } = new List<(string Kind, string? Filter)>();
+        /// <summary>The call's arguments for an owner-only handler: _bot and/or the cast event data.</summary>
+        public string OwnerArguments { get; set; } = string.Empty;
         public bool EventTakesData { get; set; }
         public bool IsErrorHandler { get; set; }
         public bool IsTemplate { get; set; }
@@ -1884,6 +2135,7 @@ public sealed class SlashAndComponentGenerator : IIncrementalGenerator
         public string? Choices { get; set; }
         public bool Autocomplete { get; set; }
         public string? EnumExtraction { get; set; }
+        public bool IsShardContext { get; set; }
         public List<LocalizedText> Localizations { get; set; } = new List<LocalizedText>();
     }
 }

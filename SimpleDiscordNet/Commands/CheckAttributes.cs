@@ -64,3 +64,36 @@ public sealed class RequireBotPermissionsAttribute(PermissionFlags permissions) 
 /// admins and developers. Read-only team members aren't included.
 /// </summary>
 public sealed class RequireOwnerAttribute : CheckAttribute;
+
+/// <summary>
+/// Limits a command, right-click menu, button, select menu or modal (or a whole class of them) to the servers in one or
+/// more named lists that the app fills while running, for example the servers that paid for a feature. Commands and menus
+/// are registered only in those servers and appear or disappear there at once when the list changes; buttons, select
+/// menus and modals refuse use elsewhere with a private message. A list with no servers means nowhere.
+/// This is the only way to limit a command to certain servers. For a fixed few, fill a list at start:
+/// bot.SetServerList("admin", [111, 222]).
+/// Example: [ServerList("music")], then bot.AddToServerList("music", guildId).
+/// </summary>
+public sealed class ServerListAttribute(params string[] lists) : CheckAttribute
+{
+    public string[] Lists { get; } = lists;
+}
+
+/// <summary>
+/// Limits a handler to these Discord users, with no roles to set up. Others still see a command in the list (Discord
+/// doesn't let a bot hide commands per user) but are refused with a private message.
+/// Example: [RequireUserId(123456789012345678)]
+/// </summary>
+public sealed class RequireUserIdAttribute(params ulong[] users) : CheckAttribute
+{
+    public ulong[] Users { get; } = users;
+}
+
+/// <summary>
+/// Limits a handler to the users in one or more named lists that the app fills while running, so who is allowed can
+/// change without a rebuild. Example: [RequireUserList("staff")], then bot.AddToUserList("staff", userId).
+/// </summary>
+public sealed class RequireUserListAttribute(params string[] lists) : CheckAttribute
+{
+    public string[] Lists { get; } = lists;
+}

@@ -5,15 +5,22 @@ using SimpleDiscordNet.Rest;
 
 namespace SimpleDiscordNet.Commands;
 
-internal sealed class SlashCommandService(NativeLogger logger, CommandPermissionService? permissionService = null)
+internal sealed class SlashCommandService(NativeLogger logger, CommandPermissionService? permissionService = null, RuntimeCommands? runtime = null)
 {
     // New delegate-based storage populated by source generator at runtime
     private readonly Dictionary<string, CommandHandler> _ungrouped = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, CommandHandler>> _grouped = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, Dictionary<string, CommandHandler>>> _subGrouped = new(StringComparer.Ordinal);
     private readonly CommandPermissionService? _permissionService = permissionService;
+    // Commands can be added while running (an app that loads more attribute code later), so the tables are guarded
+    private readonly Lock _gate = new();
 
     public void RegisterGenerated(string? group, string name, CommandHandler handler)
+    {
+        lock (_gate) RegisterLocked(group, name, handler);
+    }
+
+    private void RegisterLocked(string? group, string name, CommandHandler handler)
     {
         if (string.IsNullOrWhiteSpace(group))
         {
@@ -29,9 +36,14 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
 
     public void RegisterGenerated(string? group, string? subGroup, string name, CommandHandler handler)
     {
+        lock (_gate) RegisterLocked(group, subGroup, name, handler);
+    }
+
+    private void RegisterLocked(string? group, string? subGroup, string name, CommandHandler handler)
+    {
         if (string.IsNullOrWhiteSpace(subGroup))
         {
-            RegisterGenerated(group, name, handler);
+            RegisterLocked(group, name, handler);
             return;
         }
 
@@ -51,7 +63,53 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
         subDict[name] = handler;
     }
 
+    /// <summary>Removes a manifest's handlers (a plugin was unloaded). Only entries that are still that manifest's are removed.</summary>
+    public void UnregisterGeneratedManifest(IGeneratedManifest manifest)
+    {
+        lock (_gate)
+        {
+            RemoveSame(_ungrouped, manifest.Ungrouped);
+            foreach ((string group, IReadOnlyDictionary<string, CommandHandler> subs) in manifest.Grouped)
+            {
+                if (!_grouped.TryGetValue(group, out Dictionary<string, CommandHandler>? inner)) continue;
+                RemoveSame(inner, subs);
+                if (inner.Count == 0) _grouped.Remove(group);
+            }
+            foreach ((string group, IReadOnlyDictionary<string, IReadOnlyDictionary<string, CommandHandler>> subGroups) in manifest.SubGrouped)
+            {
+                if (!_subGrouped.TryGetValue(group, out Dictionary<string, Dictionary<string, CommandHandler>>? groupDict)) continue;
+                foreach ((string subGroup, IReadOnlyDictionary<string, CommandHandler> subs) in subGroups)
+                {
+                    if (!groupDict.TryGetValue(subGroup, out Dictionary<string, CommandHandler>? inner)) continue;
+                    RemoveSame(inner, subs);
+                    if (inner.Count == 0) groupDict.Remove(subGroup);
+                }
+                if (groupDict.Count == 0) _subGrouped.Remove(group);
+            }
+        }
+    }
+
+    /// <summary>Removes entries that are still the very same handler, so a newer load with the same names stays.</summary>
+    private static void RemoveSame(Dictionary<string, CommandHandler> table, IReadOnlyDictionary<string, CommandHandler> removed)
+    {
+        foreach ((string key, CommandHandler handler) in removed)
+        {
+            if (table.TryGetValue(key, out CommandHandler? current) && ReferenceEquals(current, handler)) table.Remove(key);
+        }
+    }
+
+    /// <summary>True if a top-level command without a group has a handler.</summary>
+    internal bool HasUngrouped(string name)
+    {
+        lock (_gate) return _ungrouped.ContainsKey(name);
+    }
+
     public void RegisterGeneratedManifest(IGeneratedManifest manifest)
+    {
+        lock (_gate) RegisterManifestLocked(manifest);
+    }
+
+    private void RegisterManifestLocked(IGeneratedManifest manifest)
     {
         foreach (var kv in manifest.Ungrouped)
             _ungrouped[kv.Key] = kv.Value;
@@ -101,28 +159,35 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
         string? group = data.SubcommandGroup;
         string? sub = data.Subcommand;
 
-        // Only generated delegate-based handlers are supported
-        if (group is not null && sub is not null)
+        // Handlers added while running come first: the server's own, then those for every server
+        if (runtime is not null && !runtime.IsEmpty && runtime.TryGetCommand(e.GuildId, data, out CommandHandler mapped))
         {
-            if (_subGrouped.TryGetValue(top, out Dictionary<string, Dictionary<string, CommandHandler>>? groupDict) &&
-                groupDict.TryGetValue(group, out Dictionary<string, CommandHandler>? subDict) &&
-                subDict.TryGetValue(sub, out CommandHandler? handler))
+            await InvokeGeneratedAsync(mapped, e, rest, ct, top, sub, group).ConfigureAwait(false);
+            return;
+        }
+
+        // Attribute handlers: found under the lock, run outside it
+        CommandHandler? found = null;
+        lock (_gate)
+        {
+            if (group is not null && sub is not null)
             {
-                await InvokeGeneratedAsync(handler, e, rest, ct, top, sub, group).ConfigureAwait(false);
-                return;
+                if (_subGrouped.TryGetValue(top, out Dictionary<string, Dictionary<string, CommandHandler>>? groupDict) &&
+                    groupDict.TryGetValue(group, out Dictionary<string, CommandHandler>? subDict))
+                    subDict.TryGetValue(sub, out found);
+            }
+            else if (sub is not null)
+            {
+                if (_grouped.TryGetValue(top, out Dictionary<string, CommandHandler>? dict)) dict.TryGetValue(sub, out found);
+            }
+            else
+            {
+                _ungrouped.TryGetValue(top, out found);
             }
         }
-        else if (sub is not null)
+        if (found is not null)
         {
-            if (_grouped.TryGetValue(top, out Dictionary<string, CommandHandler>? dict) && dict.TryGetValue(sub, out CommandHandler? handler))
-            {
-                await InvokeGeneratedAsync(handler, e, rest, ct, top, sub, null).ConfigureAwait(false);
-                return;
-            }
-        }
-        else if (_ungrouped.TryGetValue(top, out var ungrouped))
-        {
-            await InvokeGeneratedAsync(ungrouped, e, rest, ct, top, null, null).ConfigureAwait(false);
+            await InvokeGeneratedAsync(found, e, rest, ct, top, sub, sub is null ? null : group).ConfigureAwait(false);
             return;
         }
 

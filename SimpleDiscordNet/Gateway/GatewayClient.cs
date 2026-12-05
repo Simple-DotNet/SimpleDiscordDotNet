@@ -12,7 +12,7 @@ namespace SimpleDiscordNet.Gateway;
 [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "GatewayClient uses JsonSerializerOptions configured with source-generated DiscordJsonContext for all gateway payload types.")]
 [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "GatewayClient uses JsonSerializerOptions configured with source-generated DiscordJsonContext for all gateway payload types.")]
 internal sealed partial class GatewayClient(
-    string token,
+    ProtectedToken token,
     DiscordIntents intents,
     JsonSerializerOptions json,
     int? shardId = null,
@@ -20,10 +20,25 @@ internal sealed partial class GatewayClient(
     Action<string>? debugLog = null,
     Uri? gatewayUri = null,
     Func<int, CancellationToken, Task>? identifyGate = null,
+    bool followResumeUrl = true,
+    bool rawMode = false,
     bool useProxy = true)
     : IDisposable
 {
     private volatile ClientWebSocket _ws = new();
+
+    /// <summary>Raised just before a fresh login (Identify) is sent. Resumes don't raise it.</summary>
+    public event Action? Identifying;
+
+    /// <summary>
+    /// Raised on the receive loop for every dispatch, with its name, data and sequence number. The data is only
+    /// valid during the call: a handler that keeps it must Clone() it. Handlers must return quickly.
+    /// </summary>
+    public event Action<string, JsonElement, long?>? RawDispatch;
+
+    /// <summary>True when only raw dispatches are raised: typed events are neither parsed nor raised.</summary>
+    public bool RawMode => rawMode;
+    private int _disposed; // 1 once Dispose has started
     private readonly CancellationTokenSource _internalCts = new();
     private Task? _loopTask;
     private long _seq;
@@ -164,8 +179,21 @@ internal sealed partial class GatewayClient(
         }
     }
 
-    internal void HandleDispatch(string? eventName, JsonElement data)
+    internal void HandleDispatch(string? eventName, JsonElement data, long? sequence = null)
     {
+        CountDispatch(eventName);
+        if (eventName is not null && RawDispatch is { } raw)
+        {
+            try { raw(eventName, data, sequence); }
+            catch (Exception ex) { Error?.Invoke(this, ex); }
+        }
+
+        if (rawMode)
+        {
+            HandleRawModeDispatch(eventName, data);
+            return;
+        }
+
         try
         {
             switch (eventName)
@@ -176,6 +204,7 @@ internal sealed partial class GatewayClient(
                 case "RESUMED":
                     _sessionExpired = false;
                     Interlocked.Exchange(ref _reconnectAttempt, 0);
+                    RecordResume();
                     SessionResumed?.Invoke(this, EventArgs.Empty);
                     break;
 
@@ -185,6 +214,7 @@ internal sealed partial class GatewayClient(
 
                 // Guild events
                 case "GUILD_CREATE":
+                    TrackGuildAdded(data);
                     HandleGuildCreate(data);
                     break;
                 case "GUILD_UPDATE":
@@ -194,7 +224,9 @@ internal sealed partial class GatewayClient(
                     // "unavailable" means an outage, not that the bot left, so keep the cached guild
                     if (GetBoolOrNull(data, "unavailable") != true)
                     {
-                        GuildDelete?.Invoke(this, data.GetProperty("id").GetDiscordId());
+                        ulong deletedGuildId = data.GetProperty("id").GetDiscordId();
+                        TrackGuildRemoved(deletedGuildId);
+                        GuildDelete?.Invoke(this, deletedGuildId);
                     }
                     break;
                 case "GUILD_EMOJIS_UPDATE":
@@ -427,10 +459,48 @@ internal sealed partial class GatewayClient(
         }
     }
 
+    /// <summary>
+    /// Raw mode handles only what the connection itself needs: the session (READY, RESUMED) and the shard's
+    /// guild list for its statistics, plus interactions, so command, button and modal handlers run. Nothing else is parsed.
+    /// </summary>
+    private void HandleRawModeDispatch(string? eventName, JsonElement data)
+    {
+        try
+        {
+            switch (eventName)
+            {
+                case "READY":
+                    HandleReady(data);
+                    break;
+                case "INTERACTION_CREATE":
+                    HandleInteractionCreate(data);
+                    break;
+                case "RESUMED":
+                    _sessionExpired = false;
+                    Interlocked.Exchange(ref _reconnectAttempt, 0);
+                    RecordResume();
+                    SessionResumed?.Invoke(this, EventArgs.Empty);
+                    break;
+                case "GUILD_CREATE":
+                    TrackGuildAdded(data);
+                    break;
+                case "GUILD_DELETE":
+                    if (GetBoolOrNull(data, "unavailable") != true)
+                        TrackGuildRemoved(data.GetProperty("id").GetDiscordId());
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Error?.Invoke(this, ex);
+        }
+    }
+
     private void HandleReady(JsonElement data)
     {
         _sessionId = GetStringOrNull(data, "session_id");
         _resumeGatewayUrl = GetStringOrNull(data, "resume_gateway_url");
+        TrackReadyGuilds(data);
 
         // Extract bot user information from READY event
         if (data.TryGetProperty("user", out JsonElement userObj))
@@ -602,6 +672,8 @@ internal sealed partial class GatewayClient(
 
     public void Dispose()
     {
+        // Full fence: a connect finishing now either sees this, or stored its socket where the code below disposes it
+        Interlocked.Exchange(ref _disposed, 1);
         _autoReconnect = false;
         try { _internalCts.Cancel(); } catch { /* Cancellation may throw, safe to ignore during cleanup */ }
         StopHeartbeat();

@@ -32,7 +32,7 @@ public sealed class ProxyTests
                 .Build();
             Task<string> request = FirstRequestLineAsync(useProxy ? proxy : origin, timeout.Token);
 
-            _ = bot.GetUserAsync(1, timeout.Token, useCache: false).ContinueWith(_ => { }, TaskScheduler.Default);
+            _ = bot.GetUserAsync(1, timeout.Token, useCache: false).AsTask().ContinueWith(_ => { }, TaskScheduler.Default);
 
             string line = await request;
             Assert.EndsWith("/api/v10/users/1 HTTP/1.1", line);

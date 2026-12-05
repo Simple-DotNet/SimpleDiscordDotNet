@@ -11,18 +11,15 @@ public static class QuickStart
     /// Example: var bot = QuickStart.CreateBot("your_token_here");
     /// </summary>
     /// <param name="token">Your Discord bot token from the Discord Developer Portal</param>
-    /// <param name="developmentGuildId">Optional: Guild ID for testing commands (faster sync)</param>
-    public static DiscordBot CreateBot(string token, string? developmentGuildId = null)
+    /// <param name="perServerCommands">True to register commands in each server, so changes show at once (handy while
+    /// building the bot); false for one global list, which Discord can take up to an hour to update.</param>
+    public static DiscordBot CreateBot(string token, bool perServerCommands = false)
     {
         DiscordBot.Builder builder = DiscordBot.NewBuilder()
             .WithToken(token)
             .WithIntents(DiscordIntents.Guilds | DiscordIntents.GuildMessages | DiscordIntents.MessageContent | DiscordIntents.DirectMessages);
 
-        if (developmentGuildId is not null)
-        {
-            builder.WithDevelopmentMode(true)
-                   .WithDevelopmentGuild(developmentGuildId);
-        }
+        if (perServerCommands) builder.WithCommandRegistration(Commands.CommandRegistration.PerServer);
 
         return builder.Build();
     }
@@ -33,7 +30,9 @@ public static class QuickStart
     /// Note: You must enable "Message Content Intent" and "Server Members Intent" in the Developer Portal.
     /// Example: var bot = QuickStart.CreateFullBot("your_token_here");
     /// </summary>
-    public static DiscordBot CreateFullBot(string token, string? developmentGuildId = null)
+    /// <param name="token">Your Discord bot token from the Discord Developer Portal</param>
+    /// <param name="perServerCommands">True to register commands in each server, so changes show at once.</param>
+    public static DiscordBot CreateFullBot(string token, bool perServerCommands = false)
     {
         DiscordBot.Builder builder = DiscordBot.NewBuilder()
             .WithToken(token)
@@ -46,11 +45,7 @@ public static class QuickStart
                 DiscordIntents.GuildMembers
             );
 
-        if (developmentGuildId is not null)
-        {
-            builder.WithDevelopmentMode()
-                   .WithDevelopmentGuild(developmentGuildId);
-        }
+        if (perServerCommands) builder.WithCommandRegistration(Commands.CommandRegistration.PerServer);
 
         return builder.Build();
     }

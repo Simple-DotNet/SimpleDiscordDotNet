@@ -80,28 +80,28 @@ internal sealed class DiscordContextOperations : IDiscordContextOperations
     public Task<DiscordMessage?> SendAttachmentAsync(DiscordChannel channel, string content, string fileName, ReadOnlyMemory<byte> data, EmbedBuilder? embed = null, CancellationToken ct = default)
         => _bot.SendAttachmentAsync(channel, content, fileName, data, embed, ct);
 
-    public Task<DiscordGuild?> GetGuildAsync(string guildId, CancellationToken ct = default, bool useCache = true)
+    public ValueTask<DiscordGuild?> GetGuildAsync(string guildId, CancellationToken ct = default, bool useCache = true)
         => _bot.GetGuildAsync(guildId, ct, useCache);
 
-    public Task<DiscordGuild?> GetGuildAsync(ulong guildId, CancellationToken ct = default, bool useCache = true)
+    public ValueTask<DiscordGuild?> GetGuildAsync(ulong guildId, CancellationToken ct = default, bool useCache = true)
         => _bot.GetGuildAsync(guildId, ct, useCache);
 
-    public Task<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(string guildId, CancellationToken ct = default, bool useCache = true)
+    public ValueTask<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(string guildId, CancellationToken ct = default, bool useCache = true)
         => _bot.GetGuildChannelsAsync(guildId, ct, useCache);
 
-    public Task<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(ulong guildId, CancellationToken ct = default, bool useCache = true)
+    public ValueTask<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(ulong guildId, CancellationToken ct = default, bool useCache = true)
         => _bot.GetGuildChannelsAsync(guildId, ct, useCache);
 
-    public Task<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(DiscordGuild guild, CancellationToken ct = default, bool useCache = true)
+    public ValueTask<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(DiscordGuild guild, CancellationToken ct = default, bool useCache = true)
         => _bot.GetGuildChannelsAsync(guild, ct, useCache);
 
-    public Task<IEnumerable<DiscordRole>> GetGuildRolesAsync(string guildId, CancellationToken ct = default, bool useCache = true)
+    public ValueTask<IEnumerable<DiscordRole>> GetGuildRolesAsync(string guildId, CancellationToken ct = default, bool useCache = true)
         => _bot.GetGuildRolesAsync(guildId, ct, useCache);
 
-    public Task<IEnumerable<DiscordRole>> GetGuildRolesAsync(ulong guildId, CancellationToken ct = default, bool useCache = true)
+    public ValueTask<IEnumerable<DiscordRole>> GetGuildRolesAsync(ulong guildId, CancellationToken ct = default, bool useCache = true)
         => _bot.GetGuildRolesAsync(guildId, ct, useCache);
 
-    public Task<IEnumerable<DiscordRole>> GetGuildRolesAsync(DiscordGuild guild, CancellationToken ct = default, bool useCache = true)
+    public ValueTask<IEnumerable<DiscordRole>> GetGuildRolesAsync(DiscordGuild guild, CancellationToken ct = default, bool useCache = true)
         => _bot.GetGuildRolesAsync(guild, ct, useCache);
 
     public Task<IEnumerable<DiscordMember>> ListGuildMembersAsync(string guildId, int limit = 1000, string? after = null, CancellationToken ct = default)
@@ -189,6 +189,6 @@ internal sealed class DiscordContextOperations : IDiscordContextOperations
     public Task<IEnumerable<DiscordMessage>> GetMessagesAsync(ulong channelId, int limit = 50, ulong? before = null, ulong? after = null, CancellationToken ct = default)
         => _bot.GetMessagesAsync(channelId, limit, before, after, ct);
 
-    public Task BulkDeleteMessagesAsync(string channelId, string[] messageIds, CancellationToken ct = default)
+    public Task<BulkDeleteResult> BulkDeleteMessagesAsync(string channelId, string[] messageIds, CancellationToken ct = default)
         => _bot.BulkDeleteMessagesAsync(channelId, messageIds, ct);
 }
