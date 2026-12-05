@@ -131,6 +131,19 @@ public sealed record DiscordBotOptions
     public bool EnableGatewayDebug { get; init; } = false;
 
     /// <summary>
+    /// REST API base URL, for a proxy or test server that speaks Discord's API. Defaults to https://discord.com/api/v10.
+    /// Example: ApiBaseUrl = "https://bot.example.com/api/v10"
+    /// </summary>
+    public string? ApiBaseUrl { get; init; }
+
+    /// <summary>
+    /// Gateway URL, for a proxy or test server that speaks Discord's gateway. Defaults to wss://gateway.discord.gg.
+    /// Distributed sharding still connects its shards to Discord's gateway.
+    /// Example: GatewayUrl = "wss://bot.example.com/gateway"
+    /// </summary>
+    public string? GatewayUrl { get; init; }
+
+    /// <summary>
     /// Returns a description of these options without the bot token, so they are safe to log.
     /// </summary>
     public override string ToString()

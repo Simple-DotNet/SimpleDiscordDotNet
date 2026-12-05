@@ -15,7 +15,12 @@ internal sealed partial class GatewayClient
 
     private readonly Uri _gatewayUri = gatewayUri ?? DefaultGatewayUri;
 
-    private bool CanResume => !string.IsNullOrEmpty(_sessionId) && Interlocked.Read(ref _seq) > 0;
+    /// <summary>
+    /// The connect URI for a custom gateway URL, with the same query Discord's gateway gets.
+    /// </summary>
+    internal static Uri CreateGatewayUri(string gatewayUrl) => new(gatewayUrl.TrimEnd('/') + "/" + GatewayQuery);
+
+    private bool CanResume =>!string.IsNullOrEmpty(_sessionId) && Interlocked.Read(ref _seq) > 0;
 
     private Uri GetConnectUri()
     {

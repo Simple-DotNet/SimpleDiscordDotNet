@@ -18,15 +18,17 @@ internal sealed class RestClient : IDisposable
     private readonly NativeLogger _logger;
     private readonly RateLimiter _rateLimiter;
 
-    private const string BaseUrl = "https://discord.com/api/v10";
+    internal const string DefaultBaseUrl = "https://discord.com/api/v10";
     private const int MaxRetries = 5;
+    private readonly string _baseUrl;
 
-    public RestClient(HttpClient http, string token, JsonSerializerOptions json, NativeLogger logger, RateLimiter limiter)
+    public RestClient(HttpClient http, string token, JsonSerializerOptions json, NativeLogger logger, RateLimiter limiter, string? baseUrl = null)
     {
         _http = http;
         _json = json;
         _logger = logger;
         _rateLimiter = limiter;
+        _baseUrl = (baseUrl ?? DefaultBaseUrl).TrimEnd('/');
 
         _http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bot", token);
         _http.DefaultRequestHeaders.UserAgent.ParseAdd(LibraryInfo.UserAgent);
@@ -88,7 +90,7 @@ internal sealed class RestClient : IDisposable
             using RateLimitHandle handle = await _rateLimiter.AcquireAsync(method, route, ct).ConfigureAwait(false);
 
             using HttpContent? content = contentFactory();
-            using HttpRequestMessage req = new(method, BaseUrl + route);
+            using HttpRequestMessage req = new(method, _baseUrl + route);
             req.Content = content;
             if (auditReason is not null)
             {

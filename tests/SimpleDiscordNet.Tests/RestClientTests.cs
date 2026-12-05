@@ -1,7 +1,10 @@
 using System.Net;
 using SimpleDiscordNet.Entities;
+using SimpleDiscordNet.Gateway;
+using SimpleDiscordNet.Logging;
 using SimpleDiscordNet.Models.Requests;
 using SimpleDiscordNet.Primitives;
+using SimpleDiscordNet.Rest;
 using Xunit;
 
 namespace SimpleDiscordNet.Tests;
@@ -133,5 +136,30 @@ public class RestClientTests
 
         Assert.NotEmpty(fixture.Logs);
         Assert.DoesNotContain(fixture.Logs, log => log.Contains("secret-token"));
+    }
+
+    [Fact]
+    public async Task Requests_go_to_a_custom_api_base_url()
+    {
+        StubHandler handler = new();
+        using RestClient rest = new(new HttpClient(handler), "test-token", Json.Options, new NativeLogger(), new RateLimiter(), "http://localhost:5000/api/v10/");
+
+        await rest.PostAsync("/channels/1/messages", new CreateGuildRoleRequest(), Ct);
+
+        Assert.Equal("http://localhost:5000/api/v10/channels/1/messages", Assert.Single(handler.Requests).RequestUri!.ToString());
+    }
+
+    [Fact]
+    public void Custom_urls_must_use_matching_schemes()
+    {
+        Assert.Throws<ArgumentException>(() => DiscordBot.NewBuilder().WithToken("x").WithApiBaseUrl("ws://localhost/api").Build());
+        Assert.Throws<ArgumentException>(() => DiscordBot.NewBuilder().WithToken("x").WithGatewayUrl("https://localhost/gateway").Build());
+        Assert.Throws<ArgumentException>(() => DiscordBot.NewBuilder().WithToken("x").WithApiBaseUrl("/api/v10").Build());
+    }
+
+    [Fact]
+    public void Gateway_url_gets_the_protocol_query()
+    {
+        Assert.Equal("wss://bot.example.com/gateway/?v=10&encoding=json", GatewayClient.CreateGatewayUri("wss://bot.example.com/gateway/").ToString());
     }
 }

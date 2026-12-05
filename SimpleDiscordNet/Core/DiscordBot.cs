@@ -89,8 +89,16 @@ public sealed partial class DiscordBot : IDiscordBot
         string? workerId,
         bool isOriginalCoordinator,
         SynchronizationContext? synchronizationContext,
-        bool enableGatewayDebug)
+        bool enableGatewayDebug,
+        string? apiBaseUrl,
+        string? gatewayUrl)
     {
+        if (apiBaseUrl is not null && !(Uri.TryCreate(apiBaseUrl, UriKind.Absolute, out Uri? api) && api.Scheme is "https" or "http"))
+            throw new ArgumentException("The API base URL must be an absolute http or https URL.", nameof(apiBaseUrl));
+        if (gatewayUrl is not null && !(Uri.TryCreate(gatewayUrl, UriKind.Absolute, out Uri? gateway) && gateway.Scheme is "wss" or "ws"))
+            throw new ArgumentException("The gateway URL must be an absolute ws or wss URL.", nameof(gatewayUrl));
+        Uri? gatewayUri = gatewayUrl is null ? null : GatewayClient.CreateGatewayUri(gatewayUrl);
+
         _token = token;
         _intents = intents;
         _json = json;
@@ -126,14 +134,14 @@ public sealed partial class DiscordBot : IDiscordBot
 
         RateLimiter rateLimiter = new(timeProvider ?? TimeProvider.System);
         RateLimitMonitor = rateLimiter;
-        _rest = new RestClient(httpClient, token, json, logger, rateLimiter);
+        _rest = new RestClient(httpClient, token, json, logger, rateLimiter, apiBaseUrl);
 
         // Initialize based on shard mode
         switch (shardMode)
         {
             case ShardMode.SingleProcess when shardId.HasValue && totalShards.HasValue:
                 // Single process with explicit sharding
-                _shardManager = new ShardManager(token, intents, json, logger, gatewayDebugLog);
+                _shardManager = new ShardManager(token, intents, json, logger, gatewayDebugLog, gatewayUri);
                 _shardManager.ShardCreated += WireShard;
                 break;
 
@@ -151,7 +159,7 @@ public sealed partial class DiscordBot : IDiscordBot
 
             default:
                 // Default: Single gateway (no sharding)
-                _gateway = new GatewayClient(token, intents, json, debugLog: gatewayDebugLog);
+                _gateway = new GatewayClient(token, intents, json, debugLog: gatewayDebugLog, gatewayUri: gatewayUri);
                 break;
         }
 
@@ -2780,7 +2788,9 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             options.WorkerId,
             options.IsOriginalCoordinator,
             options.SynchronizationContext,
-            options.EnableGatewayDebug);
+            options.EnableGatewayDebug,
+            options.ApiBaseUrl,
+            options.GatewayUrl);
 
         bot.RegisterGeneratedProviders();
         HandlerServices.Configure(options.Services, bot);
@@ -2833,6 +2843,8 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         private bool _isOriginalCoordinator;
         private SynchronizationContext? _synchronizationContext;
         private bool _enableGatewayDebug;
+        private string? _apiBaseUrl;
+        private string? _gatewayUrl;
         private IServiceProvider? _services;
 
         /// <summary>
@@ -3025,6 +3037,27 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         }
 
         /// <summary>
+        /// Sends REST requests to a proxy or test server that speaks Discord's API instead of https://discord.com/api/v10.
+        /// Example: builder.WithApiBaseUrl("https://bot.example.com/api/v10")
+        /// </summary>
+        public Builder WithApiBaseUrl(string apiBaseUrl)
+        {
+            _apiBaseUrl = apiBaseUrl ?? throw new ArgumentNullException(nameof(apiBaseUrl));
+            return this;
+        }
+
+        /// <summary>
+        /// Connects to a proxy or test server that speaks Discord's gateway instead of wss://gateway.discord.gg.
+        /// Distributed sharding still connects its shards to Discord's gateway.
+        /// Example: builder.WithGatewayUrl("wss://bot.example.com/gateway")
+        /// </summary>
+        public Builder WithGatewayUrl(string gatewayUrl)
+        {
+            _gatewayUrl = gatewayUrl ?? throw new ArgumentNullException(nameof(gatewayUrl));
+            return this;
+        }
+
+        /// <summary>
         /// Builds a configured <see cref="DiscordBot"/> instance.
         /// Example: var bot = builder.Build();
         /// </summary>
@@ -3034,7 +3067,8 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
                 throw new InvalidOperationException("Token is required");
 
             DiscordBot bot = new(_token!, _intents, _json, _logger, _timeProvider, _preloadGuilds, _preloadChannels, _preloadMembers, _autoLoadFullGuildData, _developmentMode, _developmentGuildIds,
-                _shardMode, _shardId, _totalShards, _coordinatorUrl, _workerListenUrl, _workerId, _isOriginalCoordinator, _synchronizationContext, _enableGatewayDebug);
+                _shardMode, _shardId, _totalShards, _coordinatorUrl, _workerListenUrl, _workerId, _isOriginalCoordinator, _synchronizationContext, _enableGatewayDebug,
+                _apiBaseUrl, _gatewayUrl);
 
             bot.RegisterGeneratedProviders();
             HandlerServices.Configure(_services, bot);

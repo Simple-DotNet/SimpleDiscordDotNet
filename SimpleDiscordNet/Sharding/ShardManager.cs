@@ -19,6 +19,7 @@ internal sealed class ShardManager : IDisposable
     private readonly JsonSerializerOptions _json;
     private readonly NativeLogger _logger;
     private readonly Action<string>? _gatewayDebugLog;
+    private readonly Uri? _gatewayUri;
     private readonly ConcurrentDictionary<int, Shard> _shards = new();
     private volatile IdentifyRateLimiter _identifyLimiter = new(maxConcurrency: 1);
     private volatile bool _disposed;
@@ -28,13 +29,14 @@ internal sealed class ShardManager : IDisposable
     /// </summary>
     public event Action<Shard>? ShardCreated;
 
-    public ShardManager(string token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null)
+    public ShardManager(string token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null, Uri? gatewayUri = null)
     {
         _token = token;
         _intents = intents;
         _json = json;
         _logger = logger;
         _gatewayDebugLog = gatewayDebugLog;
+        _gatewayUri = gatewayUri;
     }
 
     /// <summary>
@@ -53,7 +55,7 @@ internal sealed class ShardManager : IDisposable
     {
         if (_disposed) throw new ObjectDisposedException(nameof(ShardManager));
 
-        var shard = new Shard(shardId, totalShards, _token, _intents, _json, _logger, _gatewayDebugLog, (id, token) => _identifyLimiter.WaitAsync(id, token));
+        var shard = new Shard(shardId, totalShards, _token, _intents, _json, _logger, _gatewayDebugLog, (id, token) => _identifyLimiter.WaitAsync(id, token), _gatewayUri);
         if (!_shards.TryAdd(shardId, shard))
         {
             shard.Dispose();
