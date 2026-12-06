@@ -67,7 +67,7 @@ public class RestClientTests
 
         string userAgent = Assert.Single(fixture.Handler.Requests).Headers.UserAgent.ToString();
         Assert.StartsWith("DiscordBot (https://", userAgent);
-        Assert.EndsWith("1.11.0)", userAgent);
+        Assert.EndsWith("1.12.0)", userAgent);
     }
 
     [Fact]

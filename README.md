@@ -108,26 +108,28 @@ Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTI
 
 ## Version History
 
-### v1.11.0
+### v1.12.0
 
-A large release with many new attribute features, a reworked sharding system, and fixes across the library. It includes behavior changes, so read the full [Changelog 1.11.0](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Changelog-1.11.0) before you update. Release notes for earlier versions are on [Version History](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Version-History).
+Adds sharding, a raw mode, server hosting, custom addresses, run-time commands and more event attributes, and changes how commands are registered. It includes breaking changes, so read the full [Changelog 1.12.0](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Changelog-1.12.0) before you update.
 
 **Before you update**
 
-- **Re-sync your commands.** The first start after the update sends your command list again. `ulong` parameters are now string options, because Discord's integer options can't hold a snowflake.
-- **Running a cluster (distributed sharding)? Update every node together.** Cluster traffic is now signed, and nodes of different versions can't talk to each other. The mode is still experimental.
-- **Do you implement `IDiscordBot` or `IDiscordContextOperations` yourself?** They gained members. Cached lookups such as `GetGuildAsync` and `GetMemberAsync` now return `ValueTask`: await each result once, and call `.AsTask()` before `Task.WhenAll`.
-- **Some attributes and settings are gone.** `[GuildOnly]` and `[AllowInDMs]` no longer exist: commands are server-only unless you add `[Global(AllowDMs = true)]`. `WithDevelopmentMode` and `WithDevelopmentGuild` are gone: use `WithCommandRegistration(CommandRegistration.PerServer)`. `InteractionContext.ShardId` is gone: use a `[ShardContext]` parameter.
+- **Re-sync your commands.** The first start after the update sends your command list again. Commands now work in servers only unless you add `[Global(AllowDMs = true)]`.
+- **Running a cluster (distributed sharding)? Update every node together.** Cluster traffic is now encrypted between the nodes, and the cluster was rebuilt. The mode is still experimental.
+- **Do you implement `IDiscordBot` or `IDiscordContextOperations` yourself?** They changed. Cached lookups such as `GetGuildAsync` and `GetMemberAsync` now return `ValueTask`: await each result once, and call `.AsTask()` before `Task.WhenAll`.
+- **Some attributes and settings are gone.** `[GuildOnly]` and `[AllowInDMs]` no longer exist. `WithDevelopmentMode` and `WithDevelopmentGuild` are gone: use `WithCommandRegistration(CommandRegistration.PerServer)`. `InteractionContext.ShardId` is gone: use a `[ShardContext]` parameter.
 
 **What is new**
 
-- Checks and cooldowns, enum options, replying by returning a value, data in component IDs, confirmations and pagination, forms as plain classes, and constructor injection for handlers.
 - Over 40 event attributes such as `[OnMemberJoined]`, plus owner-only attributes for raw gateway events, shards and statistics warnings.
-- Command translation, DM and user-install support, and a generated help command.
-- Polls, threads, forum posts, layout messages (Components V2), forwarding, member and message search, bulk bans and application emojis.
 - Sharding in one process, or distributed across machines (experimental), with shard information for the bot's owner.
 - A raw mode, server hosting for other bots, custom addresses and proxy support, raw REST calls, message queues, traffic control, statistics and a server index.
+- Command registration per server or globally, server lists, and commands added or removed while the bot runs.
 
-**Distributed sharding timing.** A new cluster starts its shards one startup wait (50 seconds) after the coordinator starts. If you set `WithMinimumClusterSize` and the workers join more than 15 seconds after the coordinator, the first shards start one startup wait after the workers join. See [Cluster Settings](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Cluster-Settings).
+**Distributed sharding timing.** A new cluster starts its shards one startup wait (50 seconds) after the coordinator starts. See [Cluster Settings](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Cluster-Settings).
 
-For every breaking change, new feature and fix, see [Changelog 1.11.0](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Changelog-1.11.0).
+For every breaking change, new feature and fix, see [Changelog 1.12.0](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Changelog-1.12.0).
+
+### v1.11.0
+
+Checks and cooldowns, forms, event attributes, command translation, polls, threads, layout messages and many fixes. See [Changelog 1.11.0](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Changelog-1.11.0). Release notes for earlier versions are on [Version History](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Version-History).
