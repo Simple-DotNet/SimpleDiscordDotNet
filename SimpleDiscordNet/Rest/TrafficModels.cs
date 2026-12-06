@@ -1,8 +1,9 @@
 namespace SimpleDiscordNet.Rest;
 
 /// <summary>
-/// How urgent a REST call is. When Discord's limit of about 50 calls a second is reached, waiting calls go out
-/// in this order, and within one level the servers take turns.
+/// How urgent a REST call is. When the global limit is reached (Discord's 50 calls a second per bot, or this
+/// process's part of it with distributed sharding), waiting calls go out in this order, and within one level the
+/// servers take turns.
 /// </summary>
 public enum RestPriority
 {
@@ -23,7 +24,8 @@ public enum AtCapAction
     Wait,
 
     /// <summary>
-    /// For messages sent through a channel's message queue: wait, and join the waiting messages into one.
+    /// For messages sent through a channel's message queue: the message waits at the cap, and the lines that came in
+    /// meanwhile are joined as soon as it goes out, as many as fit in 2,000 characters per message, ignoring MaxLines.
     /// Other calls wait, as with <see cref="Wait"/>.
     /// </summary>
     Merge,
@@ -38,7 +40,10 @@ public enum AtCapAction
 /// </summary>
 public sealed record TrafficRule
 {
-    /// <summary>Most calls a minute, or null for no cap. Command replies are never capped, so users always get an answer.</summary>
+    /// <summary>
+    /// Most calls a minute, or null for no cap. Command replies (interaction replies and their follow-ups) are never
+    /// capped, so users always get an answer. Calls with another webhook's token are capped like any other call.
+    /// </summary>
     public int? CallsPerMinute { get; init; }
 
     /// <summary>The priority for calls that aren't command replies, or null to keep the default.</summary>
@@ -72,8 +77,9 @@ public enum ServerStage
 
 /// <summary>
 /// When a server counts as heavy, and what is done about it. Set at start in DiscordBotOptions.HeavyServers or with
-/// the builder, and change it any time with bot.Traffic.HeavyServers. Each server's fair share is Discord's global
-/// limit divided by the servers making calls.
+/// the builder, and change it any time with bot.Traffic.HeavyServers. Each server's fair share is the global limit
+/// this process uses divided by the servers making calls in it: Discord's whole limit, or with distributed sharding
+/// this process's part of it (the limit is per bot, so the processes split it).
 /// Example: bot.Traffic.HeavyServers = bot.Traffic.HeavyServers with { HoldBackAt = 8 };
 /// </summary>
 public sealed record HeavyServerSettings
@@ -112,16 +118,22 @@ public sealed record HeavyServerSettings
     /// <summary>How many of the server's busiest channels get slow mode.</summary>
     public int SlowModeChannels { get; init; } = 3;
 
-    internal void Validate()
+    /// <summary>
+    /// Checks the settings. Throws ArgumentOutOfRangeException (ArgumentException when HoldBackAt is below WatchAt) for
+    /// <paramref name="paramName"/>, the caller's parameter that holds them; the message names the setting. Levels and
+    /// rates must be finite numbers: NaN or infinity would make every comparison false, so no server would change stage.
+    /// </summary>
+    internal void Validate(string paramName)
     {
-        if (WatchAt <= 0 || HoldBackAt <= 0) throw new ArgumentOutOfRangeException(nameof(WatchAt), "Levels must be above 0.");
-        if (HoldBackAt < WatchAt) throw new ArgumentException("HoldBackAt must be at least WatchAt.");
-        if (MinimumCallsPerSecond < 0) throw new ArgumentOutOfRangeException(nameof(MinimumCallsPerSecond));
-        if (HeldBackCallsPerMinute < 1) throw new ArgumentOutOfRangeException(nameof(HeldBackCallsPerMinute), "Must be at least 1.");
-        if (CalmPeriod <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(CalmPeriod));
-        if (SlowModeSeconds < 1 || SlowModeSeconds > DiscordLimits.MaxSlowModeSeconds) throw new ArgumentOutOfRangeException(nameof(SlowModeSeconds), "Discord allows 1 to 21600 seconds.");
-        if (SlowModeChannels < 1) throw new ArgumentOutOfRangeException(nameof(SlowModeChannels));
-        if (SlowModeMessagesPerSecond <= 0) throw new ArgumentOutOfRangeException(nameof(SlowModeMessagesPerSecond));
+        if (!double.IsFinite(WatchAt) || WatchAt <= 0) throw new ArgumentOutOfRangeException(paramName, WatchAt, "WatchAt must be a number above 0.");
+        if (!double.IsFinite(HoldBackAt) || HoldBackAt <= 0) throw new ArgumentOutOfRangeException(paramName, HoldBackAt, "HoldBackAt must be a number above 0.");
+        if (HoldBackAt < WatchAt) throw new ArgumentException("HoldBackAt must be at least WatchAt.", paramName);
+        if (!double.IsFinite(MinimumCallsPerSecond) || MinimumCallsPerSecond < 0) throw new ArgumentOutOfRangeException(paramName, MinimumCallsPerSecond, "MinimumCallsPerSecond must be a number, 0 or more.");
+        if (HeldBackCallsPerMinute < 1) throw new ArgumentOutOfRangeException(paramName, HeldBackCallsPerMinute, "HeldBackCallsPerMinute must be at least 1.");
+        if (CalmPeriod <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(paramName, CalmPeriod, "CalmPeriod must be more than zero.");
+        if (SlowModeSeconds < 1 || SlowModeSeconds > DiscordLimits.MaxSlowModeSeconds) throw new ArgumentOutOfRangeException(paramName, SlowModeSeconds, "SlowModeSeconds: Discord allows 1 to 21600 seconds.");
+        if (SlowModeChannels < 1) throw new ArgumentOutOfRangeException(paramName, SlowModeChannels, "SlowModeChannels must be at least 1.");
+        if (!double.IsFinite(SlowModeMessagesPerSecond) || SlowModeMessagesPerSecond <= 0) throw new ArgumentOutOfRangeException(paramName, SlowModeMessagesPerSecond, "SlowModeMessagesPerSecond must be a number above 0.");
     }
 }
 
@@ -159,4 +171,18 @@ public sealed record ServerStageChangedEvent
 /// <summary>
 /// A REST call was not sent because its server's or channel's cap was reached and its rule says Drop.
 /// </summary>
-public sealed class RestCallDroppedException(string message) : Exception(message);
+public sealed class RestCallDroppedException(string message, TimeSpan? retryAfter = null) : Exception(message)
+{
+    /// <summary>How long until the cap has room again, when known.</summary>
+    public TimeSpan? RetryAfter { get; } = retryAfter;
+}
+
+/// <summary>
+/// Discord kept answering 429 (rate limited) until the REST client's retries ran out. StatusCode is TooManyRequests.
+/// </summary>
+public sealed class RestRateLimitedException(string message, TimeSpan retryAfter)
+    : HttpRequestException(message, null, System.Net.HttpStatusCode.TooManyRequests)
+{
+    /// <summary>The wait Discord gave in its last 429.</summary>
+    public TimeSpan RetryAfter { get; } = retryAfter;
+}

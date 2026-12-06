@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using SimpleDiscordNet.Gateway;
 using SimpleDiscordNet.Statistics;
 
 namespace SimpleDiscordNet.Rest;
@@ -50,7 +51,7 @@ public sealed class TrafficControl : ITrafficPolicy
         _limiter = limiter;
         _guildOf = guildOf;
         settings ??= new HeavyServerSettings();
-        settings.Validate();
+        settings.Validate(nameof(settings));
         _settings = settings;
     }
 
@@ -66,7 +67,7 @@ public sealed class TrafficControl : ITrafficPolicy
         set
         {
             ArgumentNullException.ThrowIfNull(value);
-            value.Validate();
+            value.Validate(nameof(value));
             Volatile.Write(ref _settings, value);
         }
     }
@@ -116,30 +117,89 @@ public sealed class TrafficControl : ITrafficPolicy
         return _stages.TryGetValue(guildId, out StageState? state) ? state.Stage : ServerStage.Normal;
     }
 
+    /// <summary>
+    /// The ticket for a gateway send made for a hosted client in a server. The bot's own sends go before it on the
+    /// connection, and a held-back server's go after every other server's, as its REST calls get low priority.
+    /// </summary>
+    internal GatewayTicket ClientGatewayTicket(ulong guildId)
+        => new(guildId, guildId != 0 && GetStage(guildId) >= ServerStage.HeldBack ? GatewayPriority.HeldBack : GatewayPriority.Client);
+
     /// <summary>Every server that isn't Normal, with its stage.</summary>
     public IReadOnlyDictionary<ulong, ServerStage> GetHeavyServers()
         => _stages.Where(s => s.Value.Stage != ServerStage.Normal).ToDictionary(s => s.Key, s => s.Value.Stage);
 
-    /// <summary>Moves a server back to Normal at once, putting back any slow mode the library turned on.</summary>
+    /// <summary>
+    /// Moves a server back to Normal at once, putting back any slow mode the library turned on. A server already at
+    /// Normal is left as it is (no StageChanged). Does nothing once the bot is stopping: stopping puts every slow mode
+    /// back itself. A check running at the same moment can't undo the reset: a stage it worked out from the stage
+    /// before the reset isn't applied, and the next check starts from Normal.
+    /// </summary>
     public void ResetStage(ulong guildId)
     {
+        if (Volatile.Read(ref _stopping)) return;
         if (_stages.TryGetValue(guildId, out StageState? state))
-            Transition(guildId, state, ServerStage.Normal, null, 0, "reset by the program");
+            Transition(guildId, state, null, ServerStage.Normal, null, 0, "reset by the program");
     }
 
     /// <summary>
     /// Gives the REST calls made in this flow of code a priority, until the returned handle is disposed.
-    /// Use it in a using statement around background work.
+    /// Use it in a using statement around background work. A value that isn't one of RestPriority's throws
+    /// ArgumentOutOfRangeException.
     /// </summary>
-    public IDisposable UsePriority(RestPriority priority) => new PriorityScope(priority);
+    public IDisposable UsePriority(RestPriority priority)
+    {
+        CheckPriority(priority, nameof(priority));
+        return new PriorityScope(priority);
+    }
 
-    internal static void SetFlowPriority(RestPriority priority) => s_priority.Value = priority;
+    internal static void SetFlowPriority(RestPriority priority)
+    {
+        CheckPriority(priority, nameof(priority));
+        s_priority.Value = priority;
+    }
+
+    private static void CheckPriority(RestPriority priority, string name)
+    {
+        if (priority is not (RestPriority.High or RestPriority.Normal or RestPriority.Low))
+            throw new ArgumentOutOfRangeException(name, priority, "The priority must be RestPriority.High, Normal or Low.");
+    }
+
+    // True in the library's own slow-mode reads and writes, which are part of holding a server back and so
+    // don't wait in that server's caps
+    private static readonly AsyncLocal<bool> s_ownCall = new();
+
+    private long _applicationId; // the bot's application ID once known, 0 before; read and written with Interlocked
+
+    /// <summary>
+    /// The bot's application ID, set by the bot once it knows it (from an interaction or from Discord). Interaction
+    /// replies are sent to /webhooks/{application ID}/{interaction token}, so with it they are told apart from other
+    /// webhooks' calls. 0 while it isn't known.
+    /// </summary>
+    internal ulong ApplicationId
+    {
+        get => (ulong)Interlocked.Read(ref _applicationId);
+        set
+        {
+            Interlocked.Exchange(ref _applicationId, (long)value);
+            // The global limit's exemption covers interaction replies only, which the limiter tells apart by the same ID
+            _limiter.ApplicationId = value;
+        }
+    }
+
+    /// <summary>
+    /// True for a command reply: an /interactions route, or a webhook route with a token whose webhook is the bot's
+    /// application (an interaction's follow-up). Another webhook's route with a token is an ordinary call. While the
+    /// application ID isn't known yet, every webhook route with a token counts as a command reply, so no reply is held back.
+    /// </summary>
+    internal bool IsCommandReply(string route) => RestRoute.IsInteractionRoute(route, ApplicationId);
 
     ValueTask<RestTicket> ITrafficPolicy.AdmitAsync(string route, CancellationToken ct)
     {
         ulong guildId = _guildOf(route);
-        if (RestRoute.IsGlobalLimitExempt(route))
+        if (IsCommandReply(route))
             return new ValueTask<RestTicket>(new RestTicket(guildId, RestPriority.High));
+        if (s_ownCall.Value)
+            return new ValueTask<RestTicket>(new RestTicket(guildId, RestPriority.Normal));
 
         ulong channelId = ChannelOf(route);
         TrafficRule? channelRule = channelId != 0 && _channelRules.TryGetValue(channelId, out TrafficRule? cr) ? cr : null;
@@ -155,29 +215,51 @@ public sealed class TrafficControl : ITrafficPolicy
         if (channelCap is null && serverCap is null && heldCap is null)
             return new ValueTask<RestTicket>(ticket);
 
-        // A rule that says Drop drops at once when its cap is full
-        if (channelCap is not null && channelRule!.AtCap == AtCapAction.Drop && !channelCap.HasRoom())
-            throw new RestCallDroppedException($"The channel's cap of {channelCap.Limit} calls a minute was reached ({RestRoute.Redact(route)}).");
-        if (serverCap is not null && serverRule!.AtCap == AtCapAction.Drop && !serverCap.HasRoom())
-            throw new RestCallDroppedException($"The server's cap of {serverCap.Limit} calls a minute was reached ({RestRoute.Redact(route)}).");
+        // A rule that says Drop drops at once when its cap is full. Its call is taken in the same step as the check, so a
+        // call made at the same moment can't fill the cap in between and leave this one waiting. A call that is dropped
+        // gives back what it took from the channel's cap.
+        bool channelDrops = channelCap is not null && channelRule!.AtCap == AtCapAction.Drop;
+        bool serverDrops = serverCap is not null && serverRule!.AtCap == AtCapAction.Drop;
+        if (channelDrops && !channelCap!.TryTake(out TimeSpan channelWait))
+            throw new RestCallDroppedException($"The channel's cap of {channelCap.Limit} calls a minute was reached ({RestRoute.Redact(route)}).", channelWait);
+        if (serverDrops && !serverCap!.TryTake(out TimeSpan serverWait))
+        {
+            if (channelDrops) channelCap!.GiveBack();
+            throw new RestCallDroppedException($"The server's cap of {serverCap.Limit} calls a minute was reached ({RestRoute.Redact(route)}).", serverWait);
+        }
 
-        // Take one call from each cap in turn. Caps already taken stay taken when a later one must be waited for, since the call will go.
-        CapWindow?[] caps = [channelCap, serverCap, heldCap];
+        // Take one call from each cap that waits, in turn. Caps already taken stay taken when a later one must be waited
+        // for, since the call will go; if that wait is cancelled, the call won't go, and every cap it took is given back.
+        CapWindow?[] caps = [channelDrops ? null : channelCap, serverDrops ? null : serverCap, heldCap];
         int full = 0;
         while (full < caps.Length && (caps[full] is not { } cap || cap.TryTake(out _)))
             full++;
-        return full == caps.Length ? new ValueTask<RestTicket>(ticket) : WaitForCapsAsync(ticket, caps, full, ct);
+        if (full == caps.Length) return new ValueTask<RestTicket>(ticket);
+
+        CapWindow?[] dropped = [channelDrops ? channelCap : null, serverDrops ? serverCap : null];
+        return WaitForCapsAsync(ticket, caps, full, dropped, ct);
     }
 
-    private static async ValueTask<RestTicket> WaitForCapsAsync(RestTicket ticket, CapWindow?[] caps, int from, CancellationToken ct)
+    private static async ValueTask<RestTicket> WaitForCapsAsync(RestTicket ticket, CapWindow?[] caps, int from, CapWindow?[] dropped, CancellationToken ct)
     {
-        for (int i = from; i < caps.Length; i++)
+        int i = from;
+        try
         {
-            if (caps[i] is not { } cap) continue;
-            while (!cap.TryTake(out TimeSpan wait))
-                await Task.Delay(wait, ct).ConfigureAwait(false);
+            for (; i < caps.Length; i++)
+            {
+                if (caps[i] is not { } cap) continue;
+                while (!cap.TryTake(out TimeSpan wait))
+                    await Task.Delay(wait, ct).ConfigureAwait(false);
+            }
+            return ticket;
         }
-        return ticket;
+        catch
+        {
+            // The call never goes: what it took isn't used. Caps before i were taken; the one at i wasn't.
+            for (int taken = 0; taken < i; taken++) caps[taken]?.GiveBack();
+            foreach (CapWindow? cap in dropped) cap?.GiveBack();
+            throw;
+        }
     }
 
     /// <summary>
@@ -186,6 +268,8 @@ public sealed class TrafficControl : ITrafficPolicy
     /// </summary>
     internal void Evaluate(IEnumerable<KeyValuePair<ulong, ServerCounters>> servers, int invalidRequests, DateTimeOffset now)
     {
+        // Once the bot is stopping, no server changes stage, so no slow mode is turned on after it has been put back
+        if (Volatile.Read(ref _stopping)) return;
         double scale = invalidRequests >= 8000 ? 0.2 : invalidRequests >= 5000 ? 0.5 : invalidRequests < 4000 ? 1 : _globalScale;
         if (scale != _globalScale)
         {
@@ -233,23 +317,28 @@ public sealed class TrafficControl : ITrafficPolicy
                 if (current == ServerStage.SlowMode && !settings.SlowModeEnabled) target = ServerStage.HeldBack;
 
                 bool calm = counters.RestRateShort < watchLevel && (current != ServerStage.SlowMode || messages < settings.SlowModeMessagesPerSecond / 2);
-                if (target == current && current != ServerStage.Normal && calm)
+                // Under the server's lock, which a change of stage (ResetStage included) also takes to clear it
+                lock (state)
                 {
-                    state.CalmSince ??= now;
-                    if (now - state.CalmSince.Value >= settings.CalmPeriod)
+                    if (target == current && current != ServerStage.Normal && calm)
                     {
-                        target = current - 1;
-                        state.CalmSince = now;
+                        state.CalmSince ??= now;
+                        if (now - state.CalmSince.Value >= settings.CalmPeriod)
+                        {
+                            target = current - 1;
+                            state.CalmSince = now;
+                        }
                     }
-                }
-                else if (!calm)
-                {
-                    state.CalmSince = null;
+                    else if (!calm)
+                    {
+                        state.CalmSince = null;
+                    }
                 }
             }
 
+            Decided?.Invoke(guildId);
             if (target != current)
-                Transition(guildId, state, target, counters, fairShare, null);
+                Transition(guildId, state, current, target, counters, fairShare, null);
             if (state.Stage == ServerStage.Normal && !state.HasSlowMode)
             {
                 counters.CountChannels(false);
@@ -258,11 +347,50 @@ public sealed class TrafficControl : ITrafficPolicy
         }
     }
 
-    private void Transition(ulong guildId, StageState state, ServerStage target, ServerCounters? counters, double fairShare, string? why)
+    /// <summary>For tests: runs in Evaluate after a server's next stage was worked out, before it is applied.</summary>
+    internal Action<ulong>? Decided { get; set; }
+
+    /// <summary>
+    /// Moves a server to <paramref name="target"/>. With <paramref name="expected"/>, only when the server is still at
+    /// that stage: Evaluate worked the target out from it, and a change made since (by ResetStage) wins. The stage is
+    /// read and written, and slow-mode work queued, under the server's lock, so two changes at once queue their work in
+    /// the order the stage changed and neither is lost or done twice.
+    /// </summary>
+    private void Transition(ulong guildId, StageState state, ServerStage? expected, ServerStage target, ServerCounters? counters, double fairShare, string? why)
     {
-        ServerStage from = state.Stage;
-        state.Stage = target;
-        state.CalmSince = null;
+        ServerStage from;
+        bool slowWork;
+        string summary;
+        lock (state)
+        {
+            from = state.Stage;
+            if ((expected is { } stage && from != stage) || from == target) return;
+            state.Stage = target;
+            state.CalmSince = null;
+
+            summary = $"Server {guildId} moved from {from} to {target}" + (why is null
+                ? $": {counters?.RestRateShort ?? 0:F1} calls a second recently, {counters?.RestRateLong ?? 0:F1} over a minute, fair share {fairShare:F2}."
+                : $" ({why}).");
+
+            slowWork = true;
+            if (target == ServerStage.SlowMode && from != ServerStage.SlowMode && counters is not null)
+            {
+                ulong[] busiest = counters.BusiestChannels(HeavyServers.SlowModeChannels);
+                string turnedOn = summary;
+                ServerStage was = from;
+                StartSlowModeWork(state, () => ApplySlowModeAsync(guildId, state, busiest, channels => Raise(Make(was, channels, turnedOn + $" Slow mode on in {channels.Count} channel(s)."))));
+            }
+            else if (from == ServerStage.SlowMode && target != ServerStage.SlowMode)
+            {
+                string putBack = summary;
+                ServerStage was = from;
+                StartSlowModeWork(state, () => RestoreSlowModeAsync(state, channels => Raise(Make(was, channels, putBack + $" Slow mode put back in {channels.Count} channel(s)."))));
+            }
+            else
+            {
+                slowWork = false;
+            }
+        }
 
         if (target >= ServerStage.HeldBack && counters is not null)
             counters.CountChannels(true);
@@ -272,10 +400,13 @@ public sealed class TrafficControl : ITrafficPolicy
             counters?.CountChannels(false);
         }
 
-        ServerStageChangedEvent Make(IReadOnlyList<ulong> channels, string message) => new()
+        // A change with slow-mode work raises StageChanged when that work ends, off this thread
+        if (!slowWork) Raise(Make(from, [], summary));
+
+        ServerStageChangedEvent Make(ServerStage left, IReadOnlyList<ulong> channels, string message) => new()
         {
             GuildId = guildId,
-            From = from,
+            From = left,
             To = target,
             CallsPerSecond = Math.Round(counters?.RestRateShort ?? 0, 2),
             CallsPerSecondLong = Math.Round(counters?.RestRateLong ?? 0, 2),
@@ -284,27 +415,47 @@ public sealed class TrafficControl : ITrafficPolicy
             SlowModeChannels = channels,
             Message = message,
         };
+    }
 
-        string summary = $"Server {guildId} moved from {from} to {target}" + (why is null
-            ? $": {counters?.RestRateShort ?? 0:F1} calls a second recently, {counters?.RestRateLong ?? 0:F1} over a minute, fair share {fairShare:F2}."
-            : $" ({why}).");
+    // Slow mode being turned on or put back, so stopping can wait for it before it puts everything back
+    private readonly List<Task> _slowModeWork = [];
+    private bool _stopping; // set under _slowModeWork's lock; once set, it stays set (a stopped bot doesn't start again)
 
-        if (target == ServerStage.SlowMode && from != ServerStage.SlowMode && counters is not null)
+    /// <summary>
+    /// Starts slow-mode work and keeps track of it, unless the bot is stopping. A server's slow-mode work runs one
+    /// piece at a time, in order: putting slow mode back waits for turning it on to finish, so it puts back every
+    /// channel that was changed, and the other way round.
+    /// </summary>
+    private void StartSlowModeWork(StageState state, Func<Task> work)
+    {
+        lock (_slowModeWork)
         {
-            ulong[] busiest = counters.BusiestChannels(HeavyServers.SlowModeChannels);
-            _ = ApplySlowModeAsync(guildId, state, busiest, channels => Raise(Make(channels, summary + $" Slow mode on in {channels.Count} channel(s).")));
-            return;
+            if (Volatile.Read(ref _stopping)) return;
+            _slowModeWork.RemoveAll(static t => t.IsCompleted);
+            Task next = RunAfterAsync(state.Work, work);
+            state.Work = next;
+            _slowModeWork.Add(next);
         }
-        if (from == ServerStage.SlowMode && target != ServerStage.SlowMode)
+    }
+
+    private static async Task RunAfterAsync(Task previous, Func<Task> work)
+    {
+        try
         {
-            _ = RestoreSlowModeAsync(state, channels => Raise(Make(channels, summary + $" Slow mode put back in {channels.Count} channel(s).")));
-            return;
+            await previous.ConfigureAwait(false);
         }
-        Raise(Make([], summary));
+        catch
+        {
+            // The earlier piece reports its own failures; this one runs anyway
+        }
+        // Always on a pool thread: when the earlier piece has already ended, the await above goes on synchronously on the
+        // caller's thread, which holds the server's lock and _slowModeWork's, and the work ends by raising StageChanged
+        await Task.Run(work).ConfigureAwait(false);
     }
 
     private async Task ApplySlowModeAsync(ulong guildId, StageState state, ulong[] channels, Action<IReadOnlyList<ulong>> done)
     {
+        s_ownCall.Value = true;
         List<ulong> changed = [];
         if (ReadSlowMode is { } read && WriteSlowMode is { } write)
         {
@@ -313,8 +464,14 @@ public sealed class TrafficControl : ITrafficPolicy
             {
                 try
                 {
+                    if (Volatile.Read(ref _stopping)) break;
+                    // The server left SlowMode while this ran (it calmed down, or was reset): the channels not changed
+                    // yet stay as they are, and the restore queued behind this puts back the ones that were
+                    if (state.Stage != ServerStage.SlowMode) break;
                     int old = await read(channelId, CancellationToken.None).ConfigureAwait(false) ?? 0;
                     if (old >= seconds) continue;
+                    // Stopping waits for this, then puts back what it saved; a channel not changed yet isn't changed
+                    if (Volatile.Read(ref _stopping) || state.Stage != ServerStage.SlowMode) break;
                     await write(channelId, seconds, CancellationToken.None).ConfigureAwait(false);
                     lock (state) state.Saved[channelId] = old;
                     changed.Add(channelId);
@@ -330,6 +487,7 @@ public sealed class TrafficControl : ITrafficPolicy
 
     private async Task RestoreSlowModeAsync(StageState state, Action<IReadOnlyList<ulong>> done)
     {
+        s_ownCall.Value = true;
         KeyValuePair<ulong, int>[] saved;
         lock (state)
         {
@@ -355,11 +513,40 @@ public sealed class TrafficControl : ITrafficPolicy
         done(restored);
     }
 
-    /// <summary>Puts back every slow mode the library turned on. Called when the bot stops.</summary>
+    /// <summary>
+    /// Puts back every slow mode the library turned on. Called when the bot stops. From then on no server changes
+    /// stage (Evaluate and ResetStage do nothing); slow mode still being turned on is waited for first, so what it
+    /// changes is put back too. Every server ends at Normal.
+    /// </summary>
     internal async Task RestoreAllAsync()
     {
-        foreach (StageState state in _stages.Values)
+        Task[] running;
+        lock (_slowModeWork)
+        {
+            _stopping = true;
+            running = _slowModeWork.ToArray();
+            _slowModeWork.Clear();
+        }
+        try
+        {
+            await Task.WhenAll(running).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log?.Invoke($"Slow mode work failed while the bot stopped: {ex.Message}", ex);
+        }
+
+        foreach ((ulong guildId, StageState state) in _stages)
+        {
             await RestoreSlowModeAsync(state, static _ => { }).ConfigureAwait(false);
+            lock (state)
+            {
+                state.Stage = ServerStage.Normal;
+                state.CalmSince = null;
+            }
+            _caps.TryRemove((CapHeldBack, guildId), out _);
+        }
+        _stages.Clear();
     }
 
     private void Raise(ServerStageChangedEvent e)
@@ -386,6 +573,8 @@ public sealed class TrafficControl : ITrafficPolicy
     {
         if (rule.CallsPerMinute is < 1)
             throw new ArgumentOutOfRangeException(nameof(rule), "CallsPerMinute must be at least 1, or null for no cap.");
+        if (rule.Priority is { } priority && priority is not (RestPriority.High or RestPriority.Normal or RestPriority.Low))
+            throw new ArgumentOutOfRangeException(nameof(rule), "Priority must be RestPriority.High, Normal or Low, or null for the default.");
     }
 
     private static ulong ChannelOf(string route)
@@ -400,9 +589,13 @@ public sealed class TrafficControl : ITrafficPolicy
     private sealed class StageState
     {
         private volatile ServerStage _stage;
+        /// <summary>Read without a lock; written, with CalmSince, under lock(this) (see Transition).</summary>
         public ServerStage Stage { get => _stage; set => _stage = value; }
         public DateTimeOffset? CalmSince { get; set; }
         public Dictionary<ulong, int> Saved { get; } = [];
+
+        /// <summary>The server's last slow-mode work; the next waits for it. Changed under the owner's _slowModeWork lock.</summary>
+        public Task Work { get; set; } = Task.CompletedTask;
         public bool HasSlowMode { get { lock (this) return Saved.Count > 0; } }
     }
 
@@ -433,12 +626,16 @@ public sealed class TrafficControl : ITrafficPolicy
 
         public int Limit { get => _limit; set => _limit = value; }
 
-        public bool HasRoom()
+        /// <summary>Gives back the call taken last, for a call that was dropped after all.</summary>
+        public void GiveBack()
         {
             lock (_times)
             {
-                Prune(Environment.TickCount64);
-                return _times.Count < _limit;
+                if (_times.Count == 0) return;
+                // The newest entry is at the end of the queue; keep every other one, in order
+                int keep = _times.Count - 1;
+                for (int i = 0; i < keep; i++) _times.Enqueue(_times.Dequeue());
+                _times.Dequeue();
             }
         }
 

@@ -95,7 +95,7 @@ public class CustomGatewayResumeTests : IDisposable
 
     public CustomGatewayResumeTests()
     {
-        _gateway = new GatewayClient("token", DiscordIntents.Guilds, Json.Options, gatewayUri: _server.Uri, followResumeUrl: false);
+        _gateway = new GatewayClient("token", DiscordIntents.Guilds, Json.Options, gatewayUri: _server.Uri, followResumeUrl: false, useProxy: false);
     }
 
     public void Dispose()
@@ -184,6 +184,64 @@ public class AllShardsTests
     }
 
     [Fact]
+    public async Task A_started_bot_restarts_every_shard_with_the_new_count_and_checks_the_logins_left_first()
+    {
+        using FakeGateway server = new();
+        using RestFixture rest = new();
+        int remaining = 1000;
+        rest.Handler.Respond = request => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(request.RequestUri!.AbsolutePath.EndsWith("/gateway/bot", StringComparison.Ordinal)
+                ? $$$"""{"url":"wss://gateway.discord.gg","shards":2,"session_start_limit":{"total":1000,"remaining":{{{Volatile.Read(ref remaining)}}},"reset_after":60000,"max_concurrency":16}}"""
+                : "[]"),
+        };
+        DiscordBot bot = DiscordBot.NewBuilder().WithToken("x").WithShards().WithGatewayUrl(server.Uri.GetLeftPart(UriPartial.Path)).WithProxy(false).Build();
+        CoreReflection.UseStubRest(bot, rest);
+        ShardManager manager = (ShardManager)CoreReflection.Field(bot, "_shardManager")!;
+        int GatewayBotReads() => rest.Handler.Requests.ToArray().Count(r => r.RequestUri!.AbsolutePath.EndsWith("/gateway/bot", StringComparison.Ordinal));
+        try
+        {
+            await bot.StartAsync(); // Discord recommends 2
+            FakeConnection[] before = [await server.NextConnectionAsync(), await server.NextConnectionAsync()];
+            Assert.Equal(2, manager.ShardCount);
+            int readsAtStart = GatewayBotReads();
+
+            // Too few logins left: refused before anything stops
+            Volatile.Write(ref remaining, 2);
+            InvalidOperationException refused = await Assert.ThrowsAsync<InvalidOperationException>(() => bot.RestartWithShardCountAsync(3));
+            Assert.Contains("only 2 are left", refused.Message, StringComparison.Ordinal);
+            Assert.Equal(2, manager.ShardCount);
+            Assert.Equal([2, 2], new[] { manager.GetShard(0)!.Total, manager.GetShard(1)!.Total });
+
+            Volatile.Write(ref remaining, 1000);
+            await bot.RestartWithShardCountAsync(3);
+
+            // The old connections were closed (or dropped), and three new ones opened for the new count
+            foreach (FakeConnection old in before)
+            {
+                try
+                {
+                    await old.ReceiveCloseAsync();
+                }
+                catch (WebSocketException)
+                {
+                    // Dropped rather than closed: gone either way
+                }
+            }
+            FakeConnection[] after = [await server.NextConnectionAsync(), await server.NextConnectionAsync(), await server.NextConnectionAsync()];
+            Assert.Equal(3, after.Length);
+            Assert.Equal(3, manager.ShardCount);
+            Assert.All(Enumerable.Range(0, 3), id => Assert.Equal(3, manager.GetShard(id)!.Total));
+            Assert.Equal(3, bot.Shards.Count);
+            Assert.Equal(readsAtStart + 2, GatewayBotReads()); // read again for each restart, the refused one too
+        }
+        finally
+        {
+            await bot.StopAsync();
+        }
+    }
+
+    [Fact]
     public void A_bot_with_all_shards_runs_none_before_it_starts()
     {
         using DiscordBot bot = DiscordBot.NewBuilder().WithToken("x").WithShards(4).Build();
@@ -210,7 +268,7 @@ public class IdentifyCountTests : IDisposable
 
     public IdentifyCountTests()
     {
-        _gateway = new GatewayClient("token", DiscordIntents.Guilds, Json.Options, gatewayUri: _server.Uri);
+        _gateway = new GatewayClient("token", DiscordIntents.Guilds, Json.Options, gatewayUri: _server.Uri, useProxy: false);
         _gateway.Identifying += () => Interlocked.Increment(ref _identifies);
     }
 
@@ -233,6 +291,12 @@ public class IdentifyCountTests : IDisposable
         FakeConnection second = await _server.NextConnectionAsync();
         await second.HelloAsync();
         await second.ReceiveOpAsync(6);
+
+        // A later mark, so a resume counted wrongly has landed before the check: the receive loop handles this
+        // dispatch only after the resume's own handling ended, and a heartbeat carrying its number comes after that
+        await second.SendAsync("""{"op":0,"s":42,"t":"RESUMED","d":{}}""");
+        await second.SendAsync("""{"op":1,"d":null}""");
+        while ((await second.ReceiveOpAsync(1)).GetProperty("d") is not { ValueKind: JsonValueKind.Number } seq || seq.GetInt64() != 42) { }
 
         Assert.Equal(1, Volatile.Read(ref _identifies));
     }

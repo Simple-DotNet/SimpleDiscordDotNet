@@ -51,18 +51,25 @@ public sealed record DiscordMessage
     }
 
     /// <summary>
+    /// The operations the helpers below use: the bot that produced this message (its author is bound to that bot),
+    /// and only for a message the app built itself, DiscordContext.Operations.
+    /// </summary>
+    private Context.IDiscordContextOperations Operations
+        => (Context.IDiscordContextOperations?)Author?.Origin ?? Context.DiscordContext.Operations;
+
+    /// <summary>
     /// Pins this message in its channel.
     /// Example: await message.PinAsync();
     /// </summary>
     public Task PinAsync(CancellationToken ct = default)
-        => Context.DiscordContext.Operations.PinMessageAsync(ChannelId, Id, ct);
+        => Operations.PinMessageAsync(ChannelId, Id, ct);
 
     /// <summary>
     /// Unpins this message from its channel.
     /// Example: await message.UnpinAsync();
     /// </summary>
     public Task UnpinAsync(CancellationToken ct = default)
-        => Context.DiscordContext.Operations.UnpinMessageAsync(ChannelId, Id, ct);
+        => Operations.UnpinMessageAsync(ChannelId, Id, ct);
 
     /// <summary>
     /// Starts a thread from this message.
@@ -71,35 +78,35 @@ public sealed record DiscordMessage
     /// <param name="name">Thread name</param>
     /// <param name="autoArchiveMinutes">Minutes of inactivity before archiving: 60, 1440, 4320 or 10080</param>
     public Task<DiscordChannel?> CreateThreadAsync(string name, int? autoArchiveMinutes = null, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.CreateThreadFromMessageAsync(ChannelId, Id, name, autoArchiveMinutes, ct);
+        => Operations.CreateThreadFromMessageAsync(ChannelId, Id, name, autoArchiveMinutes, ct);
 
     /// <summary>
     /// Forwards this message to another channel. The bot must be able to read the message.
     /// Example: await message.ForwardAsync(logChannelId);
     /// </summary>
     public Task<DiscordMessage?> ForwardAsync(ulong toChannelId, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.ForwardMessageAsync(toChannelId, ChannelId, Id, ct);
+        => Operations.ForwardMessageAsync(toChannelId, ChannelId, Id, ct);
 
     /// <summary>
     /// Ends this message's poll early and returns the updated message.
     /// Example: await message.EndPollAsync();
     /// </summary>
     public Task<DiscordMessage?> EndPollAsync(CancellationToken ct = default)
-        => Context.DiscordContext.Operations.EndPollAsync(ChannelId, Id, ct);
+        => Operations.EndPollAsync(ChannelId, Id, ct);
 
     /// <summary>
     /// Gets everyone who voted for a poll answer.
     /// Example: var voters = await message.GetPollVotersAsync(message.Poll!.Answers[0].Answer_Id);
     /// </summary>
     public Task<IEnumerable<DiscordUser>> GetPollVotersAsync(int answerId, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.GetPollVotersAsync(ChannelId, Id, answerId, ct);
+        => Operations.GetPollVotersAsync(ChannelId, Id, answerId, ct);
 
     /// <summary>
     /// Deletes this message.
     /// Example: await message.DeleteAsync();
     /// </summary>
     public Task DeleteAsync(CancellationToken ct = default)
-        => Context.DiscordContext.Operations.DeleteMessageAsync(ChannelId, Id, ct);
+        => Operations.DeleteMessageAsync(ChannelId, Id, ct);
 }
 
 /// <summary>

@@ -30,11 +30,12 @@ public sealed partial class DiscordBot : IDiscordBot
     private readonly DiscordIntents _intents;
     private readonly JsonSerializerOptions _json;
     private readonly NativeLogger _logger;
-    private readonly RestClient _rest;
+    private RestClient _rest; // replaced only by UseRestForTests
+    private readonly HttpClient _http; // The REST client's connection pool; RestClient doesn't own it, the bot does
     private readonly GatewayClient? _gateway; // For non-sharded mode
     private readonly TimeProvider _time;
     private readonly Shard? _singleShard; // Status and rates of the non-sharded gateway, shown as shard 0 of 1
-    private ShardManager? _shardManager; // For SingleProcess sharding
+    private readonly ShardManager? _shardManager; // For SingleProcess sharding; never replaced, so one read is enough
     private readonly ShardCoordinator? _coordinator; // For Distributed coordinator
     private readonly DistributedWorker? _worker; // For Distributed worker
     private readonly ShardManager? _workerShards; // The shards a distributed worker runs
@@ -49,19 +50,78 @@ public sealed partial class DiscordBot : IDiscordBot
     private ApplicationCommandDefinition[]? _globalDefinitions;    // the attribute commands registered globally; reset with the above
     private CommandRegistration _registration;                     // builder.WithCommandRegistration
     private readonly SemaphoreSlim _globalGate = new(1, 1);
-    private int _globalHash;
+    private byte[]? _globalHash; // SHA-256 of the global list last sent, as the per-server lists are compared
     private bool _globalSent;
     private readonly NamedIdLists _serverLists;
     private readonly NamedIdLists _userLists = new();
     private readonly CancellationTokenSource _cts = new();
+
+    /// <summary>
+    /// The bot's stop token, for work that reads it late (after a yield or an await), when the stop may have disposed
+    /// the source already: a stopped bot gives a cancelled token, so that work ends as cancelled instead of throwing
+    /// ObjectDisposedException and logging an error.
+    /// </summary>
+    internal CancellationToken StopToken
+    {
+        get
+        {
+            try
+            {
+                return _cts.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                return new CancellationToken(true);
+            }
+        }
+    }
     private readonly EntityCache _cache = new();
+
+    /// <summary>A channel from this bot's own cache (not the process-wide DiscordContext, which may be another bot's).</summary>
+    internal DiscordChannel? CachedChannel(ulong channelId) => _cache.TryGetChannel(channelId, out DiscordChannel channel) ? channel : null;
+
+    /// <summary>
+    /// This bot's operations for entity helpers. The entities it caches, fetches or raises in events are bound to
+    /// these, so their helpers (guild.BanAsync, channel.DeleteAsync, ...) act through this bot.
+    /// </summary>
+    internal DiscordContextOperations ContextOperations { get; }
+
+    /// <summary>
+    /// Logs one warning when a custom address is plain http:// or ws://, not on this machine, and this library's
+    /// encryption is off: every call and the gateway login then carry the bot token in the clear.
+    /// </summary>
+    private static void WarnIfPlain(DiscordAddresses addresses, NativeLogger logger)
+    {
+        IReadOnlyList<string> plain = addresses.PlainRemoteAddresses();
+        if (plain.Count == 0) return;
+        logger.Log(LogLevel.Warning, $"The bot token will be sent unencrypted to {string.Join(" and ", plain)}: it is a plain http:// or ws:// address " +
+            "on another machine. Use https:// and wss://, or WithEncryptedPlainConnections() with a host (ServerHosting).");
+    }
+
     private readonly SessionStartTracker _sessionStarts = new();
     private readonly bool _allShards; // WithShards: this process runs every shard
     private int _runningTotal; // The shard count the shards run with, in WithShards mode
     private readonly SemaphoreSlim _reshardLock = new(1, 1);
-    private readonly bool _rawMode; // WithRawMode: raw events only, no typed events or cache
+    private readonly bool _rawMode; // WithRawMode: interactions and connection events only, no other typed events, no cache
+
+    /// <summary>
+    /// The most raw events that wait for RawEventReceived and [OnRawEvent] handlers. Past this, new events are dropped
+    /// rather than waited for, because the writer is the connection's receive loop: waiting would stop heartbeats
+    /// and drop the connection. At a few thousand events a second this is well over ten seconds of backlog.
+    /// The queue is bounded by count, not by size: each waiting event holds a copy of its payload, so a handler that
+    /// stalls can make the process hold up to this many events times the size of an event (a message is a few KB, a
+    /// large server's GUILD_CREATE can be megabytes) before events are dropped.
+    /// </summary>
+    internal const int RawEventQueueCapacity = 100_000;
     private readonly System.Threading.Channels.Channel<RawGatewayEvent> _rawEvents =
-        System.Threading.Channels.Channel.CreateUnbounded<RawGatewayEvent>(new System.Threading.Channels.UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        System.Threading.Channels.Channel.CreateBounded<RawGatewayEvent>(new System.Threading.Channels.BoundedChannelOptions(RawEventQueueCapacity)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = System.Threading.Channels.BoundedChannelFullMode.Wait, // TryWrite then refuses when full, and the event is counted as dropped
+        });
+    private long _rawEventsDropped;
+    private int _rawQueueFull; // 1 while the queue is full: the warning is logged once per full spell
     private Task? _rawEventPump;
     private readonly StatisticsCollector _stats;
     private readonly MessageQueues _messageQueues;
@@ -84,22 +144,37 @@ public sealed partial class DiscordBot : IDiscordBot
     private System.Reflection.Assembly[] _ownerAssemblies = [];
     private OwnerEventHandler[] _ownerRaw = [];
     private readonly Lock _ownerGate = new();
+    // The owner-only handlers attached to this bot, each with what takes it off again; guarded by _ownerGate
+    private readonly Dictionary<OwnerEventHandler, Action> _ownerAttached = new(ReferenceEqualityComparer.Instance);
     private Action<OwnerEventHandler>? _onOwnerHandlerAdded;
+    // This bot's own instances of handler classes, built with this bot and its services (WithServices)
+    private readonly HandlerScope _handlers;
     private ulong _homeServer; // ForServer: the one server this bot is for, or 0
     private int _homeLogins;   // fresh logins (READY) seen by a bot for one server
 
     private readonly ShardMode _shardMode;
     private readonly int? _shardId;
     private readonly int? _totalShards;
-    private readonly string? _coordinatorUrl;
-    private readonly string? _workerListenUrl;
-    private readonly string? _workerId;
 
-    private int _started;
-    private volatile int _disposedState;
+    private int _started;      // 1 from StartAsync until it fails; a failed start sets it back so it can be tried again
+    private int _loopsStarted; // the background loops start once, on the first StartAsync
+    private int _workerPreloadStarted; // a worker's cache preload starts once, when its first shard is wired
+    private bool _gatewayConnected; // the single gateway connected (a retried start doesn't connect it twice)
+    private bool _hostingStarted;
+    private int _knownTotalShards; // the shard count of the shards created here (a distributed worker's), 0 until one is
+    private volatile int _disposedState; // 1 once StopAsync or DisposeAsync has begun; they share one shutdown
+
+    // Starting and stopping meet here: a start registers under it, and stopping (which sets _disposedState under it)
+    // cancels that start and waits for it to end before it closes anything, so nothing a start opens outlives the stop
+    private readonly Lock _lifecycle = new();
+    private CancellationTokenSource? _startCancel; // the running StartAsync's token, under _lifecycle
+    private Task? _startRun;                       // ends when the running StartAsync does, under _lifecycle
+    private Task? _startOutcome;                   // as _startRun, and fails when that start fails: what a call made meanwhile waits for
 
     // Track pending member chunk requests to know when the guild is fully loaded
+    // Servers whose member chunks are awaited, with the number of the request that asked for them
     private readonly ConcurrentDictionary<ulong, int> _pendingMemberChunks = new();
+    private int _memberChunkRequests;
 
     // Track in-flight fire-and-forget tasks for graceful shutdown. Each task removes itself when it finishes.
     private readonly ConcurrentDictionary<Task, byte> _fireAndForgetTasks = new();
@@ -130,8 +205,12 @@ public sealed partial class DiscordBot : IDiscordBot
         bool rawMode = false,
         HeavyServerSettings? heavyServers = null,
         MessageQueueSettings? messageQueueDefaults = null,
-        ServerHostingOptions? serverHosting = null)
+        ServerHostingOptions? serverHosting = null,
+        IServiceProvider? services = null,
+        int minimumClusterSize = 0,
+        int? workerMaxShards = null)
     {
+        _handlers = new HandlerScope(new HandlerServices(services, this));
         _rawMode = rawMode;
         _cache.Disabled = rawMode;
         _allShards = allShards && shardMode == ShardMode.SingleProcess;
@@ -147,29 +226,52 @@ public sealed partial class DiscordBot : IDiscordBot
         _shardMode = shardMode;
         _shardId = shardId;
         _totalShards = totalShards;
-        _coordinatorUrl = coordinatorUrl;
-        _workerListenUrl = workerListenUrl;
-        _workerId = workerId;
 
         Action<string>? gatewayDebugLog = enableGatewayDebug ? message => logger.Log(LogLevel.Debug, message) : null;
 
-        HttpClient httpClient = new(new SocketsHttpHandler
+        HttpClient httpClient = new(HostEncryptionClient.Handler(addresses.Encryption, HostCertificateTrust.Handler(addresses.Trust, () => new SocketsHttpHandler
         {
             AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate,
             EnableMultipleHttp2Connections = true,
             PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
             ConnectTimeout = TimeSpan.FromSeconds(20),
-            UseProxy = addresses.UseProxy
-        })
+            UseProxy = addresses.UseProxy,
+            // Discord's API doesn't redirect; a redirect from another server isn't followed (the same as the trusted handler)
+            AllowAutoRedirect = false
+        })))
         {
             Timeout = TimeSpan.FromSeconds(30)
         };
+        _http = httpClient;
+        // If anything below throws, nothing else will dispose what this constructor made: the rate limiter's
+        // timers would keep running and the connection pool would stay open
+        bool constructed = false;
+        using FailureCleanup undoOnFailure = new(() =>
+        {
+            if (constructed) return;
+            DisposeQuietly(_singleShard);
+            DisposeQuietly(_gateway);
+            DisposeQuietly(_shardManager);
+            DisposeQuietly(_workerShards);
+            DisposeQuietly(_coordinator);
+            DisposeQuietly(_worker);
+            DisposeQuietly(_rest);
+            DisposeQuietly(RateLimitMonitor as IDisposable);
+            DisposeQuietly(_http);
+        });
 
         _time = timeProvider ?? TimeProvider.System;
         RateLimiter rateLimiter = new(_time);
         RateLimitMonitor = rateLimiter;
         _rest = new RestClient(httpClient, protectedToken, json, logger, rateLimiter, addresses.Rest);
+
+        // The entities this bot caches or fetches act through this bot, whichever bot DiscordContext holds
+        ContextOperations = new DiscordContextOperations(this, _cache);
+        _cache.Operations = ContextOperations;
+        _rest.Binder = ContextOperations;
+        WarnIfPlain(addresses, logger);
         _stats = new StatisticsCollector(ChannelGuild, rawMode);
+        _stats.ShardOf = guildId => CurrentTotalShards is var total and > 0 ? ShardCalculator.CalculateShardId(guildId, total) : null;
         _stats.Warning += OnStatisticsWarning;
         _rest.Observer = _stats;
         Traffic = new TrafficControl(rateLimiter, _stats.GuildOf, heavyServers)
@@ -181,6 +283,8 @@ public sealed partial class DiscordBot : IDiscordBot
         _rest.Traffic = Traffic;
         _stats.Traffic = Traffic;
         _messageQueues = new MessageQueues(SendQueuedAsync, ChannelGuild, g => Traffic.GetStage(g) >= ServerStage.HeldBack, logger, messageQueueDefaults);
+        _messageQueues.MergesAtCap = (c, g) => Traffic.GetChannelRule(c) is { CallsPerMinute: not null, AtCap: AtCapAction.Merge }
+            || (g != 0 && Traffic.GetServerRule(g) is { CallsPerMinute: not null, AtCap: AtCapAction.Merge });
         _messageQueues.Stopped += OnMessageQueueStopped;
         Hosting = serverHosting is null ? null : new ServerHosting(serverHosting, new HostBackend(this), logger);
 
@@ -195,22 +299,26 @@ public sealed partial class DiscordBot : IDiscordBot
 
             case ShardMode.Distributed when coordinatorUrl is null:
                 // Only workers are given a coordinator URL, so without one this node is a coordinator
-                _coordinator = new ShardCoordinator(protectedToken, workerListenUrl ?? "https://+:8443/", logger, addresses);
+                _coordinator = new ShardCoordinator(protectedToken, workerListenUrl ?? "http://+:8443/", logger, addresses, minimumClusterSize);
+                // The global limit is per bot: the coordinator says what part of it this process uses
+                _coordinator.GlobalShareChanged = rateLimiter.SetGlobalShare;
                 break;
 
             case ShardMode.Distributed:
                 // Distributed worker
-                workerId ??= $"{Environment.MachineName}-{Guid.NewGuid():N}";
+                workerId ??= ClusterId.DefaultWorkerId(workerListenUrl ?? "http://+:8080/");
                 _workerShards = new ShardManager(protectedToken, intents, json, logger, gatewayDebugLog, addresses, rawMode) { HostUrl = ShardUrl.ToAdvertised(workerListenUrl ?? "http://+:8080/") };
                 _workerShards.ShardCreated += WireShard;
                 _workerShards.ShardStopped += ForgetShardGuilds;
                 _worker = new DistributedWorker(ClusterAuth.DeriveSecret(token), logger, workerId, workerListenUrl ?? "http://+:8080/", coordinatorUrl,
-                    _workerShards, ownsHost: true, ClusterTimings.Default);
+                    _workerShards, ownsHost: true, ClusterTimings.Default, workerMaxShards);
+                // The global limit is per bot: the coordinator says what part of it this process uses
+                _worker.GlobalShareChanged = rateLimiter.SetGlobalShare;
                 break;
 
             default:
                 // Default: Single gateway (no sharding)
-                _gateway = new GatewayClient(protectedToken, intents, json, debugLog: gatewayDebugLog, gatewayUri: addresses.Gateway, followResumeUrl: !addresses.CustomGateway, rawMode: rawMode, useProxy: addresses.UseProxy);
+                _gateway = new GatewayClient(protectedToken, intents, json, debugLog: gatewayDebugLog, gatewayUri: addresses.Gateway, followResumeUrl: !addresses.CustomGateway, rawMode: rawMode, useProxy: addresses.UseProxy, hostTrust: addresses.Trust, hostEncryption: addresses.Encryption);
                 _singleShard = new Shard(_gateway, 0, 1, logger);
                 break;
         }
@@ -224,7 +332,7 @@ public sealed partial class DiscordBot : IDiscordBot
         _permissionService = new CommandPermissionService(logger);
         _slashCommands = new SlashCommandService(logger, _permissionService, _runtimeCommands);
         _components = new ComponentService(logger, _runtimeCommands);
-        _autocomplete = new AutocompleteService(logger, _runtimeCommands);
+        _autocomplete = new AutocompleteService(logger, _runtimeCommands, _slashCommands, _permissionService);
         _serverLists = new NamedIdLists(OnServerListChanged);
         _commandRegistry = new GuildCommandRegistry(GeneratedForGuild, GlobalDefinitions, g => Hosting?.HasClients(g) == true,
             async (g, method, route, body, ct) =>
@@ -245,6 +353,13 @@ public sealed partial class DiscordBot : IDiscordBot
 
         // Centralized wiring
         WireGatewayEvents();
+        constructed = true;
+    }
+
+    /// <summary>Runs an action when the scope ends; the constructor uses it to release what it made if it throws.</summary>
+    private sealed class FailureCleanup(Action cleanup) : IDisposable
+    {
+        public void Dispose() => cleanup();
     }
 
     /// <summary>
@@ -254,10 +369,13 @@ public sealed partial class DiscordBot : IDiscordBot
     /// </summary>
     public DiscordUser? BotUser => _botUser;
 
+    /// <summary>This bot's own handler class instances; generated code reaches them through HandlerInstances.</summary>
+    internal HandlerScope HandlerScope => _handlers;
+
     /// <summary>
     /// Manage custom per-guild command permissions at runtime.
     /// Allows registering permission checks that are evaluated before command execution.
-    /// Example: bot.Permissions.RegisterGuildRule("123456789", "ban", ctx => ctx.Member?.Roles.Any(r => r.Id == "mod_role") ?? false);
+    /// Example: bot.Permissions.RegisterGuildRule("123456789", "ban", ctx => ctx.Member?.HasRole(123456789012345678UL) ?? false);
     /// </summary>
     public ICommandPermissions Permissions => _permissionService;
 
@@ -302,20 +420,24 @@ public sealed partial class DiscordBot : IDiscordBot
         return total <= 0 ? null : GetShard(ShardCalculator.CalculateShardId(guildId, total));
     }
 
+    // Read on every event and statistics call, so it reads fields only and builds nothing
     private int CurrentTotalShards
         => _singleShard is not null ? 1
          : _allShards ? Volatile.Read(ref _runningTotal)
-         : _totalShards ?? Shards.FirstOrDefault()?.Total ?? 0;
+         : _totalShards ?? Volatile.Read(ref _knownTotalShards);
 
     /// <summary>
     /// How many fresh gateway logins the bot token has left, from Discord's last figure minus the logins
-    /// this process made since. Null until it has been read (at start). Every shard that logs in fresh uses one.
+    /// this process made since. Null until it has been read (at start), and always null on a distributed coordinator,
+    /// which logs no shard in itself (each worker reads and counts its own logins). Every shard that logs in fresh uses one.
     /// Example: SessionStartLimit? logins = bot.SessionStarts;
     /// </summary>
     public SessionStartLimit? SessionStarts => _sessionStarts.Snapshot(_time.GetUtcNow());
 
     // ----- Statistics -----
-    // On the bot object only, so code that doesn't hold the bot (handlers, plugins) can't read them.
+    // On the bot object only, so code that doesn't hold the bot (handlers, plugins) isn't handed them. This is a guard
+    // for ordinary code, not a sandbox: code in the same process that can get hold of the bot (reflection, a static
+    // reference, TrustAssembly) can read them, as OwnerEventRegistry says of the owner-only handlers.
 
     /// <summary>
     /// Raised when a figure crosses a warning level: a shard near its gateway send limit, a slow or missed command reply,
@@ -331,24 +453,12 @@ public sealed partial class DiscordBot : IDiscordBot
     /// </summary>
     public BotStatistics GetStatistics()
     {
-        int total = CurrentTotalShards;
-        Dictionary<int, (long Calls, long RateLimited)> restByShard = [];
-        if (total > 0)
-        {
-            foreach ((ulong guildId, ServerCounters counters) in _stats.Servers)
-            {
-                int shard = ShardCalculator.CalculateShardId(guildId, total);
-                restByShard.TryGetValue(shard, out (long Calls, long RateLimited) sum);
-                restByShard[shard] = (sum.Calls + Interlocked.Read(ref counters.RestCalls), sum.RateLimited + Interlocked.Read(ref counters.Rest429s));
-            }
-        }
-
         List<ShardStatistics> shards = [];
         foreach (Shard shard in RunningShards())
         {
             GatewayClient gateway = shard.Gateway;
             (int used, int limit) = gateway.GetSendWindow();
-            restByShard.TryGetValue(shard.Id, out (long Calls, long RateLimited) rest);
+            (long restCalls, long rest429s) = _stats.GetShardRest(shard.Id);
             shards.Add(new ShardStatistics
             {
                 Id = shard.Id,
@@ -366,8 +476,8 @@ public sealed partial class DiscordBot : IDiscordBot
                 LastCloseCode = gateway.LastCloseCode,
                 LastCloseAt = gateway.LastCloseAt,
                 GuildCount = shard.GuildCount,
-                RestCalls = rest.Calls,
-                Rest429s = rest.RateLimited,
+                RestCalls = restCalls,
+                Rest429s = rest429s,
             });
         }
 
@@ -385,14 +495,19 @@ public sealed partial class DiscordBot : IDiscordBot
     }
 
     /// <summary>
-    /// Figures for one server: events, REST calls, 429s, response times and command replies. Null until the bot has seen the server.
+    /// Figures for one server: events, REST calls, 429s, response times and command replies. Null until the bot has seen
+    /// the server, and again after the server has had nothing counted for 10 minutes while no connection here has it
+    /// (its figures are then dropped). Its ShardId is -1 while this process doesn't know the shard count yet (when
+    /// <see cref="GetShardForGuild"/> gives null).
     /// Example: ServerStatistics? s = bot.GetServerStatistics(guildId); Console.WriteLine($"{s?.InteractionReplyMs} ms to reply");
     /// </summary>
     public ServerStatistics? GetServerStatistics(ulong guildId)
         => _stats.GetServer(guildId, ShardOf(guildId), _pendingMemberChunks.ContainsKey(guildId) ? 1 : 0);
 
     /// <summary>
-    /// Figures for every server the bot has seen. For 10,000 servers this builds 10,000 records, so don't call it many times a second.
+    /// Figures for every server the bot has seen, except servers dropped after 10 minutes with nothing counted while no
+    /// connection here has them. For 10,000 servers this builds 10,000 records, so don't call it many times a second.
+    /// A server's ShardId is -1 while this process doesn't know the shard count yet.
     /// Example: var busiest = bot.GetAllServerStatistics().OrderByDescending(s => s.EventsPerSecond).Take(10);
     /// </summary>
     public IReadOnlyList<ServerStatistics> GetAllServerStatistics()
@@ -403,11 +518,15 @@ public sealed partial class DiscordBot : IDiscordBot
         return all;
     }
 
+    /// <summary>The shard a server is on, or <see cref="UnknownShard"/> while the shard count isn't known (as <see cref="GetShardForGuild"/> then gives null).</summary>
     private int ShardOf(ulong guildId)
     {
         int total = CurrentTotalShards;
-        return total > 0 ? ShardCalculator.CalculateShardId(guildId, total) : 0;
+        return total > 0 ? ShardCalculator.CalculateShardId(guildId, total) : UnknownShard;
     }
+
+    /// <summary>What the statistics and the server index report as a server's ShardId while this process doesn't know the shard count yet.</summary>
+    private const int UnknownShard = -1;
 
     /// <summary>The shards this process runs: the single gateway as shard 0, or the shard manager's.</summary>
     private Shard[] RunningShards()
@@ -424,9 +543,12 @@ public sealed partial class DiscordBot : IDiscordBot
     private ulong? ChannelGuild(ulong channelId)
         => _cache.TryGetChannel(channelId, out DiscordChannel channel) ? channel.Guild_Id : null;
 
-    /// <summary>Runs a server's handler with that server set, so its REST calls count for it in the statistics.</summary>
-    // Calls a handler makes are what a person is waiting for, so they go first when Discord's global limit is reached
-    private static async Task ForServer(string? guildId, Func<Task> handler)
+    /// <summary>
+    /// Runs an interaction handler with its server set, so its REST calls count for that server in the statistics, and
+    /// at high priority: a person is waiting for them, so they go first when Discord's global limit is reached.
+    /// (Not to be confused with Builder.ForServer, which names the one server a bot is for.)
+    /// </summary>
+    private static async Task RunForServer(string? guildId, Func<Task> handler)
     {
         if (guildId is not null && ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id))
             StatisticsCollector.CurrentGuild.Value = id;
@@ -445,7 +567,8 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// A server from the bot's index: its name, shard and label. The index is kept from Discord's server events, so it
-    /// works in raw mode too. Null if the bot hasn't seen the server and it has no label.
+    /// works in raw mode too. Null if the bot hasn't seen the server and it has no label. Its ShardId is -1 while this
+    /// process doesn't know the shard count yet (when <see cref="GetShardForGuild"/> gives null).
     /// Example: IndexedServer? server = bot.GetIndexedServer(guildId);
     /// </summary>
     public IndexedServer? GetIndexedServer(ulong guildId) => _serverIndex.Get(guildId, ShardOf);
@@ -476,12 +599,13 @@ public sealed partial class DiscordBot : IDiscordBot
     /// Adds a line to a channel's message queue, which joins waiting lines into one message, so many short lines
     /// cost one call. A message goes when the first of these happens: the line limit is reached, the first line has
     /// waited the flush time, or the next line would pass Discord's 2,000 characters. Mentions don't ping by default.
-    /// Returns false if the queue is full and refuses, or the bot is stopping. Everything waiting is sent when the bot stops.
+    /// Returns false if the queue is full and refuses, or the bot is stopping or disposed. Everything waiting is sent
+    /// when the bot stops (StopAsync or DisposeAsync), for up to 10 seconds.
     /// Give guildId when the cache may not know the channel (raw mode), so a heavy server's queue can slow down.
     /// Example: bot.EnqueueMessage(logChannelId, $"{user} joined");
     /// </summary>
     public bool EnqueueMessage(ulong channelId, string text, ulong? guildId = null)
-        => _messageQueues.Enqueue(channelId, text, guildId);
+        => _disposedState == 0 && _messageQueues.Enqueue(channelId, text, guildId);
 
     /// <summary>
     /// Sets how one channel's queue joins lines. Applies from the next time the queue is created: at once if it doesn't exist
@@ -499,7 +623,10 @@ public sealed partial class DiscordBot : IDiscordBot
     /// <summary>Lines waiting in a channel's queue.</summary>
     public int GetMessageQueueLength(ulong channelId) => _messageQueues.Waiting(channelId);
 
-    /// <summary>Raised when a channel's queue stops because Discord refused it: the bot may not post there, or the channel is gone.</summary>
+    /// <summary>
+    /// Raised when a channel's queue stops because Discord refused it (the bot may not post there, or the channel is
+    /// gone), or because an unexpected error stopped it (StatusCode 0).
+    /// </summary>
     public event EventHandler<MessageQueueStoppedEvent>? MessageQueueStopped;
 
     private Task SendQueuedAsync(ulong channelId, string text, bool allowMentions, CancellationToken ct)
@@ -546,21 +673,28 @@ public sealed partial class DiscordBot : IDiscordBot
     /// a bot built with WithShards. Each shard logs in fresh, so this uses one session start per shard:
     /// unless <paramref name="force"/> is true, it is refused before anything stops if fewer logins are left
     /// than <paramref name="totalShards"/>. Events are missed while the shards reconnect, and the cache is
-    /// rebuilt from the guilds Discord sends again.
+    /// rebuilt from the guilds Discord sends again. Stopping the bot cancels it (OperationCanceledException).
+    /// <paramref name="ct"/> cancels the wait for the lock and the read of Discord's shard figures, up to the moment the
+    /// shards are stopped; from then on only stopping the bot cancels, so a cancelled token can't leave the bot with no
+    /// shards or only some.
     /// Example: await bot.RestartWithShardCountAsync(8);
     /// </summary>
     public async Task RestartWithShardCountAsync(int totalShards, bool force = false, CancellationToken ct = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(totalShards, 1);
-        if (!_allShards || _shardManager is null)
+        if (!_allShards || _shardManager is not { } manager)
             throw new InvalidOperationException("RestartWithShardCountAsync needs a bot built with WithShards, which runs every shard in this process.");
+        ObjectDisposedException.ThrowIf(_disposedState != 0, this);
         if (Volatile.Read(ref _started) == 0)
             throw new InvalidOperationException("Start the bot before changing its shard count.");
 
+        // Stopping the bot cancels this too, so no shard starts after the stop closed them
+        CancellationToken stopToken = _cts.Token;
+        using CancellationTokenSource stopOrCaller = CancellationTokenSource.CreateLinkedTokenSource(ct, stopToken);
+        ct = stopOrCaller.Token;
         await _reshardLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ShardManager manager = _shardManager ?? throw new ObjectDisposedException(nameof(DiscordBot));
             GatewayBotResponse info = await ReadGatewayBotAsync(ct).ConfigureAwait(false);
             SessionStartLimit? logins = SessionStarts;
             if (!force && logins is not null && logins.Remaining < totalShards)
@@ -569,7 +703,22 @@ public sealed partial class DiscordBot : IDiscordBot
             _logger.Log(LogLevel.Information, $"Restarting with {totalShards} shards (was {Volatile.Read(ref _runningTotal)}; Discord recommends {info.Shards})");
             await manager.StopAllAsync().ConfigureAwait(false);
             _cache.ResetAll();
-            await StartShardsAsync(manager, totalShards, ct).ConfigureAwait(false);
+            ForgetServersOfShard(0, 1); // every shard logs in fresh and sends its servers again
+            // Only stopping the bot cancels from here: a caller's token cancelled after the stop would leave the bot with
+            // no shards, or only some
+            ct = stopToken;
+            try
+            {
+                await StartShardsAsync(manager, totalShards, ct).ConfigureAwait(false);
+            }
+            catch (AggregateException failed)
+            {
+                // StartShardsAsync's message says StartAsync starts the missing ones, which isn't so here: a started bot
+                // ignores StartAsync
+                throw new AggregateException($"{failed.InnerExceptions.Count} of {totalShards} shards didn't start; the others are running. " +
+                    "Calling RestartWithShardCountAsync again stops every shard and starts them all again; StartAsync does nothing on a started bot.",
+                    failed.InnerExceptions);
+            }
         }
         finally
         {
@@ -591,12 +740,29 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// Starts shards 0 to <paramref name="totalShards"/> - 1 here. They log in in order, paced by Discord's max_concurrency.
+    /// A shard that fails to start doesn't stop the others: each is tried, failures are logged, and at the end they are
+    /// thrown together in an AggregateException whose message says StartAsync starts the missing ones (the reshard path
+    /// replaces that message). Shards already running with this count are skipped, so calling it again starts only the missing ones.
     /// </summary>
     private async Task StartShardsAsync(ShardManager manager, int totalShards, CancellationToken ct)
     {
         Volatile.Write(ref _runningTotal, totalShards);
+        List<Exception> failures = [];
         for (int shardId = 0; shardId < totalShards; shardId++)
-            await manager.StartShardAsync(shardId, totalShards, ct).ConfigureAwait(false);
+        {
+            if (manager.GetShard(shardId) is { } running && running.Total == totalShards) continue;
+            try
+            {
+                await manager.StartShardAsync(shardId, totalShards, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && ex is not ObjectDisposedException)
+            {
+                _logger.Log(LogLevel.Error, $"Shard {shardId} of {totalShards} didn't start: {ex.Message}", ex);
+                failures.Add(ex);
+            }
+        }
+        if (failures.Count > 0)
+            throw new AggregateException($"{failures.Count} of {totalShards} shards didn't start; the others are running. Calling StartAsync again starts only the missing ones.", failures);
     }
 
     /// <summary>
@@ -614,6 +780,13 @@ public sealed partial class DiscordBot : IDiscordBot
         }
     }
 
+    /// <summary>
+    /// Starts <see cref="RefreshSessionStartsAsync"/> as tracked background work, so stopping cancels it and waits for it
+    /// before the REST client is disposed (it doesn't fail against a disposed client and log that).
+    /// </summary>
+    private void RefreshSessionStartsInBackground()
+        => TrackBackgroundTask(() => RefreshSessionStartsAsync(StopToken), "the session-start read");
+
     private void OnIdentifying() => _sessionStarts.RecordLogin(_time.GetUtcNow());
 
     /// <summary>
@@ -626,13 +799,65 @@ public sealed partial class DiscordBot : IDiscordBot
         _serverIndex.OnDispatch(name, data);
         Hosting?.OnDispatch(name, data);
         if (name is "GUILD_CREATE" or "GUILD_DELETE") OnServerArrivedOrLeft(name, data);
+        if (_rawMode && name == "USER_UPDATE") ReadRawModeBotUser(data);
         // A bot for one server (a host's client) sends its list again after a fresh login (not the first), since the
         // host may have restarted and is waiting for it to claim its commands
         if (name == "READY" && _homeServer != 0 && Interlocked.Increment(ref _homeLogins) > 1 && HasAttributeCommands)
             _commandRegistry.SendAgain(_homeServer);
         if (RawEventReceived is null && !WantsOwnerRaw(name)) return;
-        _rawEvents.Writer.TryWrite(new RawGatewayEvent { Name = name, Data = data.Clone(), Sequence = sequence, ShardId = shardId });
+        QueueRawEvent(new RawGatewayEvent { Name = name, Data = data.Clone(), Sequence = sequence, ShardId = shardId });
     }
+
+    /// <summary>
+    /// Queues a raw event for the handlers, or drops it if <see cref="RawEventQueueCapacity"/> events already wait.
+    /// The first drop of a full spell is logged as a warning, and the count when the queue has room again: a spell ends
+    /// once the queue is down to half its capacity, so a handler that frees one place at a time doesn't log "full" and
+    /// "room again" for every event it finishes.
+    /// </summary>
+    internal void QueueRawEvent(RawGatewayEvent e)
+    {
+        if (_rawEvents.Writer.TryWrite(e))
+        {
+            if (Volatile.Read(ref _rawQueueFull) == 1 && _rawEvents.Reader.Count <= RawEventQueueCapacity / 2
+                && Interlocked.Exchange(ref _rawQueueFull, 0) == 1)
+                _logger.Log(LogLevel.Warning, $"The raw event queue has room again. {Interlocked.Read(ref _rawEventsDropped)} raw events have been dropped since the bot was built.");
+            return;
+        }
+        if (_disposedState != 0) return; // stopping: the queue is closed, nothing is lost that would have run
+        Interlocked.Increment(ref _rawEventsDropped);
+        if (Interlocked.Exchange(ref _rawQueueFull, 1) == 0)
+            _logger.Log(LogLevel.Warning, $"The raw event queue is full ({RawEventQueueCapacity} events wait for RawEventReceived or [OnRawEvent] handlers), so new raw events are dropped until it has room. A handler is too slow; hand long work to another task.");
+    }
+
+    /// <summary>
+    /// Raw events dropped because <see cref="RawEventQueueCapacity"/> events already waited for RawEventReceived and
+    /// [OnRawEvent] handlers, since the bot was built. Above 0 means a handler is too slow for the events coming in.
+    /// </summary>
+    public long RawEventsDropped => Interlocked.Read(ref _rawEventsDropped);
+
+    /// <summary>For tests: the bot's entity cache.</summary>
+    internal EntityCache CacheForTests => _cache;
+
+    /// <summary>For tests: the bot's REST client.</summary>
+    internal RestClient RestForTests => _rest;
+
+    /// <summary>For tests: how many tracked background tasks (handlers, loads, sends) are running.</summary>
+    internal int BackgroundTaskCount => _fireAndForgetTasks.Count;
+
+    /// <summary>
+    /// For tests: points the bot's REST calls at another client, and gives it a known application ID (when one is
+    /// given) so nothing asks Discord for it. The bot's own client is disposed (its rate limiter's timers stop); the
+    /// bot disposes the new one when it stops.
+    /// </summary>
+    internal void UseRestForTests(RestClient rest, string? applicationId = null)
+    {
+        _rest.Dispose();
+        _rest = rest;
+        if (applicationId is not null) _applicationId = applicationId;
+    }
+
+    /// <summary>For tests: the queue's reader, to free places the way the handler loop does.</summary>
+    internal System.Threading.Channels.ChannelReader<RawGatewayEvent> RawEventReaderForTests => _rawEvents.Reader;
 
     /// <summary>
     /// Commands are registered per server, as each server arrives (at start and when the bot joins one). The list is
@@ -648,8 +873,12 @@ public sealed partial class DiscordBot : IDiscordBot
             if (!outage) _commandRegistry.Forget(guildId);
             return;
         }
-        // Sent on every arrival, even when empty, so commands left from an earlier version or setting are removed
-        if (!outage && HasAttributeCommands && RegistersIn(guildId)) _commandRegistry.Enqueue(guildId);
+        // A bot with attribute commands sends on every arrival, even when none of them apply to this server (an empty
+        // list), so commands left from an earlier version or setting are removed. A bot with none sends nothing and only
+        // remembers the server (below).
+        if (outage || !RegistersIn(guildId)) return;
+        if (HasAttributeCommands) _commandRegistry.Enqueue(guildId);
+        else _commandRegistry.Arrived(guildId); // remembered, so commands added later reach it; a hosted server is read at once
     }
 
     private bool HasAttributeCommands
@@ -772,10 +1001,9 @@ public sealed partial class DiscordBot : IDiscordBot
                     JsonSerializer.Serialize(json, command, DiscordJsonContext.Default.ApplicationCommandDefinition);
                 json.WriteEndArray();
             }
-            HashCode hash = new();
-            hash.AddBytes(buffer.WrittenSpan);
-            int value = hash.ToHashCode();
-            if (!force && _globalSent && value == _globalHash) return null;
+            // SHA-256, as for the per-server lists: a 32-bit hash could, rarely, call a changed list unchanged and never send it
+            byte[] value = System.Security.Cryptography.SHA256.HashData(buffer.WrittenSpan);
+            if (!force && _globalSent && _globalHash is { } sent && value.AsSpan().SequenceEqual(sent)) return null;
 
             string app = await GetApplicationIdAsync(ct).ConfigureAwait(false);
             RawRestResponse reply = await _rest.SendRawAsync(HttpMethod.Put, $"/applications/{app}/commands", buffer.WrittenMemory, "application/json", null, ct).ConfigureAwait(false);
@@ -795,19 +1023,50 @@ public sealed partial class DiscordBot : IDiscordBot
     /// <summary>Attribute commands were added or removed while running: the lists already sent are sent again if they changed.</summary>
     private void CommandsChanged()
     {
+        // A stopped bot sends nothing: its REST client is gone, so a send would only fail and log an error
+        if (_disposedState != 0) return;
         _commandRegistry.EnqueueKnown();
         if (Volatile.Read(ref _started) == 1) QueueGlobalList();
     }
 
-    /// <summary>Sends the global list in the background, at low priority, logging a refusal.</summary>
-    private void QueueGlobalList()
+    /// <summary>
+    /// Sends the global list in the background, at low priority, logging a refusal. With no attribute commands left it
+    /// is still sent when this bot sent one before in this run, so removing the last ones takes them off Discord.
+    /// A send that fails on the way (a timeout, a network error) or that Discord answers with a 5xx is tried again later,
+    /// as the per-server lists are: after 30 seconds, doubling up to 10 minutes, at most <see cref="GuildCommandRegistry.MaxRetries"/>
+    /// times. A refusal (a 4xx) isn't retried: the same list would be refused again until the commands change.
+    /// </summary>
+    internal void QueueGlobalList()
     {
-        if (_homeServer != 0 || !HasAttributeCommands) return;
+        if (_homeServer != 0 || (!HasAttributeCommands && !Volatile.Read(ref _globalSent))) return;
         TrackBackgroundTask(async () =>
         {
-            using IDisposable priority = Traffic.UsePriority(RestPriority.Low);
-            if (await SyncGlobalListAsync(force: false, _cts.Token).ConfigureAwait(false) is { StatusCode: not 200 } reply)
-                _logger.Log(LogLevel.Warning, $"Couldn't register the global commands ({reply.StatusCode}): {LogText.Body(System.Text.Encoding.UTF8.GetString(reply.Body))}");
+            CancellationToken stopping = StopToken;
+            for (int attempt = 1; ; attempt++)
+            {
+                bool retry;
+                try
+                {
+                    using IDisposable priority = Traffic.UsePriority(RestPriority.Low);
+                    RawRestResponse? reply = await SyncGlobalListAsync(force: false, stopping).ConfigureAwait(false);
+                    retry = reply is { StatusCode: >= 500 };
+                    if (reply is { StatusCode: not 200 })
+                        _logger.Log(LogLevel.Warning, $"Couldn't register the global commands ({reply.StatusCode}): {LogText.Body(System.Text.Encoding.UTF8.GetString(reply.Body))}");
+                }
+                catch (Exception ex) when (!stopping.IsCancellationRequested)
+                {
+                    // An HttpClient timeout is a TaskCanceledException too: a failed send, not a stop
+                    retry = true;
+                    _logger.Log(LogLevel.Warning, $"Couldn't register the global commands: {ex.Message}", ex);
+                }
+                if (!retry) return;
+                if (attempt > GuildCommandRegistry.MaxRetries)
+                {
+                    _logger.Log(LogLevel.Warning, $"Gave up registering the global commands after {GuildCommandRegistry.MaxRetries} retries. They are sent again when the bot's commands change or the bot starts again.");
+                    return;
+                }
+                await Task.Delay(GuildCommandRegistry.RetryDelay(attempt), _time, stopping).ConfigureAwait(false);
+            }
         }, "global command registration");
     }
 
@@ -828,19 +1087,67 @@ public sealed partial class DiscordBot : IDiscordBot
         return all; // the usual case, every command for every server: the shared array, nothing allocated
     }
 
+    /// <summary>
+    /// Hands queued raw events to the handlers until the bot stops. Nothing an app's handler does (including a Log or
+    /// Error handler that throws while a failure is reported) ends the loop, so the queue keeps draining.
+    /// </summary>
     private async Task PumpRawEventsAsync(CancellationToken ct)
     {
         try
         {
             await foreach (RawGatewayEvent e in _rawEvents.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                RaiseOwnerEvent(RawEventReceived, e);
-                await RunOwnerRawAsync(e).ConfigureAwait(false);
+                try
+                {
+                    RaiseOwnerEvent(RawEventReceived, e);
+                    await RunOwnerRawAsync(e).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    _logger.Log(LogLevel.Error, $"Handling the raw event {LogText.Body(e.Name)} failed: {ex.Message}", ex);
+                }
             }
         }
         catch (OperationCanceledException)
         {
             // Stopping
+        }
+    }
+
+    /// <summary>
+    /// Raises DiscordEvents.Error. An app's Error handler that throws is logged, never thrown on: the callers are
+    /// loops and catch blocks that must carry on.
+    /// </summary>
+    private void ReportError(Exception ex)
+    {
+        try
+        {
+            DiscordEvents.RaiseError(this, ex);
+        }
+        catch (Exception handlerFailure)
+        {
+            _logger.Log(LogLevel.Error, $"A DiscordEvents.Error handler failed: {handlerFailure.Message}", handlerFailure);
+        }
+    }
+
+    /// <summary>
+    /// Runs the statistics loop until the bot stops. If one round throws, the failure is logged and the loop starts again
+    /// a second later, so the figures and warnings don't stop for the rest of the run.
+    /// </summary>
+    private async Task RunStatisticsAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await _stats.RunAsync(StatisticsShards, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                _logger.Log(LogLevel.Error, $"The statistics loop failed and starts again: {ex.Message}", ex);
+                try { await Task.Delay(TimeSpan.FromSeconds(1), _time, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+            }
         }
     }
 
@@ -861,18 +1168,41 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// Sends a gateway message on the connection that serves a guild: {"op": opcode, "d": data}.
-    /// The library picks the shard with Discord's formula. Login, resume and heartbeat (opcodes 1, 2, 6) are
-    /// refused. Waits for a slot in Discord's limit of 120 sends per connection per 60 seconds.
-    /// Throws if this process doesn't run that guild's shard or its connection isn't open.
+    /// The library picks the shard with Discord's formula. Only the opcodes a bot may send itself are allowed: 3
+    /// (presence), 4 (voice state), 8 (member request), 31 (soundboard sounds) and 43; login, resume and heartbeat
+    /// are the library's own. First waits for a slot in Discord's limit of 120 sends per connection per 60 seconds,
+    /// with no time limit (only <paramref name="ct"/> or the bot stopping ends that wait); the bot's own sends go before those of hosted clients, and
+    /// servers waiting for a slot take turns. Then waits up to 60 seconds for the connection's session to be ready
+    /// (logged in or resumed). A presence (opcode 3) sent this way is also kept for that connection's later fresh logins.
+    /// Throws ArgumentException for another opcode, data that isn't one JSON value in valid UTF-8, or a whole message over 4096 bytes,
+    /// which Discord would close the connection for; InvalidOperationException if
+    /// this process doesn't run that guild's shard, the connection isn't running or isn't ready in time, or it stops
+    /// or fails before or during the send (also when it is found dead while the send is in progress);
+    /// GatewaySendDroppedException (an InvalidOperationException) when that server already has a minute's worth of
+    /// sends waiting; OperationCanceledException when <paramref name="ct"/> is cancelled before the send starts; once
+    /// the send has started, <paramref name="ct"/> no longer stops it.
     /// Example: await bot.SendRawAsync(guildId, 8, Encoding.UTF8.GetBytes(memberRequestJson));
     /// </summary>
     /// <param name="data">The "d" value as UTF-8 JSON.</param>
     public Task SendRawAsync(ulong guildId, int opcode, ReadOnlyMemory<byte> data, CancellationToken ct = default)
+        => SendGatewayAsync(guildId, opcode, data, GatewayTicket.Own(guildId), ct);
+
+    /// <summary>Sends on the guild's shard with a place in line: the bot's own, or a hosted client's.</summary>
+    private Task SendGatewayAsync(ulong guildId, int opcode, ReadOnlyMemory<byte> data, GatewayTicket ticket, CancellationToken ct)
     {
         int total = CurrentTotalShards;
         if (total <= 0) throw new InvalidOperationException("The shard count isn't known yet. Start the bot first.");
+        int shardId = ShardCalculator.CalculateShardId(guildId, total);
+        GatewayClient gateway = GatewayForShard(shardId)
+            ?? throw new InvalidOperationException($"This process doesn't run shard {shardId}.");
+        return SendAndCountAsync(gateway, guildId, opcode, data, ticket, ct);
+    }
+
+    /// <summary>Sends, then counts the send for the server: one the gateway refuses or that fails isn't a send.</summary>
+    private async Task SendAndCountAsync(GatewayClient gateway, ulong guildId, int opcode, ReadOnlyMemory<byte> data, GatewayTicket ticket, CancellationToken ct)
+    {
+        await gateway.SendRawAsync(opcode, data, ticket, ct).ConfigureAwait(false);
         _stats.OnGatewaySend(guildId);
-        return SendRawToShardAsync(ShardCalculator.CalculateShardId(guildId, total), opcode, data, ct);
     }
 
     /// <summary>
@@ -888,15 +1218,23 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// Sends the same gateway message on every connection this process runs, for example a presence (opcode 3).
-    /// See <see cref="SendRawAsync"/>. Every connection is tried; failures are collected into one AggregateException.
+    /// See <see cref="SendRawAsync"/>. Every connection is tried, all at the same time (so connections that aren't ready
+    /// wait together, not one after the other); failures are collected into one AggregateException.
+    /// Throws InvalidOperationException when this process runs no connection (a sharded bot before its shards exist,
+    /// a distributed coordinator), as <see cref="SendRawToShardAsync"/> does for a shard it doesn't run.
     /// Example: await bot.SendRawToAllShardsAsync(3, presenceJson);
     /// </summary>
     public async Task SendRawToAllShardsAsync(int opcode, ReadOnlyMemory<byte> data, CancellationToken ct = default)
     {
+        GatewayClient[] gateways = AllGateways();
+        if (gateways.Length == 0) throw new InvalidOperationException("This process runs no gateway connection yet.");
+        Task[] sends = new Task[gateways.Length];
+        for (int i = 0; i < gateways.Length; i++)
+            sends[i] = gateways[i].SendRawAsync(opcode, data, ct);
         List<Exception> errors = [];
-        foreach (GatewayClient gateway in AllGateways())
+        foreach (Task send in sends)
         {
-            try { await gateway.SendRawAsync(opcode, data, ct).ConfigureAwait(false); }
+            try { await send.ConfigureAwait(false); }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { errors.Add(ex); }
         }
         if (errors.Count > 0) throw new AggregateException("Sending to some shards failed.", errors);
@@ -904,7 +1242,7 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// Sets the bot's presence on one shard's connection only. A bot's status is per connection, so every guild on
-    /// that shard sees it. Like SetPresenceAsync, a fresh login resets it.
+    /// that shard sees it. The presence is kept for that connection's later fresh logins.
     /// Example: await bot.SetShardPresenceAsync(0, "online", [BotActivity.Game("Shard 0")]);
     /// </summary>
     public Task SetShardPresenceAsync(int shardId, string status, BotActivity[]? activities = null, long? since = null, bool afk = false)
@@ -917,7 +1255,13 @@ public sealed partial class DiscordBot : IDiscordBot
     /// <summary>
     /// Sends a REST request the caller built, through the same rate limiter and retries as every other call, and
     /// returns Discord's reply as it came, error statuses included. The route is the part after the base address,
-    /// for example /channels/123/messages. Pass guildId so the call counts toward that guild's statistics.
+    /// for example /channels/123/messages. It throws ArgumentException when it doesn't start with '/', or has a '\'
+    /// or a '#' anywhere (a '#' would start a fragment the request address drops; write %23), or its path (the part
+    /// before '?') has an empty segment ("//"), a "." or ".." segment (also written
+    /// %2e) or "://". The query may hold an address, such as ?after=https://example.com/x.
+    /// Pass guildId so the call counts toward that guild's statistics.
+    /// The reply body is read up to 16 MiB; a larger reply throws HttpRequestException. A reply whose body stops
+    /// arriving ends the call after 30 seconds with TaskCanceledException.
     /// Example: RawRestResponse reply = await bot.SendRawRestAsync(HttpMethod.Get, "/users/@me");
     /// </summary>
     public async Task<RawRestResponse> SendRawRestAsync(HttpMethod method, string route, ReadOnlyMemory<byte> jsonBody = default, ulong? guildId = null, string? auditReason = null, CancellationToken ct = default)
@@ -930,59 +1274,193 @@ public sealed partial class DiscordBot : IDiscordBot
     // Events are surfaced via static SimpleDiscordNet.Events.DiscordEvents
 
     /// <summary>
-    /// Starts the bot, connects to the gateway, and begins processing events.
+    /// Starts the bot, connects to the gateway, and begins processing events. Calling it once the start has finished does
+    /// nothing. Calling it while another call is still starting waits for that start and ends as it does: it returns when
+    /// that start succeeds and throws what it threw when it fails (a retry is then a new call).
+    /// If it throws (Discord unreachable, a shard that wouldn't connect), whatever did start keeps running and the
+    /// call can be made again: the retry starts only what is missing, such as the shards that failed.
+    /// A stopped or disposed bot can't start again; build a new one. A stop or dispose while this runs cancels it (it
+    /// throws ObjectDisposedException) and waits for it to end, up to 10 seconds, so nothing it was starting (shards,
+    /// the host) keeps running after the stop.
     /// Example: await bot.StartAsync();
     /// </summary>
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
-        if (Interlocked.Exchange(ref _started, 1) == 1) return;
+        CancellationTokenSource? cancel = null;
+        TaskCompletionSource? run = null, outcome = null;
+        Task? joined = null;
+        lock (_lifecycle)
+        {
+            ObjectDisposedException.ThrowIf(_disposedState != 0, this);
+            if (Interlocked.Exchange(ref _started, 1) == 1)
+            {
+                // A start still running: this call ends as it does. None running: the bot has started.
+                joined = _startOutcome;
+                if (joined is null) return;
+            }
+            else
+            {
+                cancel = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                run = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                outcome = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _startCancel = cancel;
+                _startRun = run.Task;
+                _startOutcome = outcome.Task;
+            }
+        }
+        if (joined is not null)
+        {
+            await joined.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        CancellationToken token = cancel!.Token;
+        bool failed = false;
+        Exception? error = null;
+        try
+        {
+            if (Interlocked.Exchange(ref _loopsStarted, 1) == 0) StartLoops();
 
+            // Commands are registered per server as servers arrive (OnServerArrivedOrLeft); the global list once, here.
+            // A retried start queues it again, which sends nothing if the first one got through (the list's hash is the same).
+            QueueGlobalList();
+
+            await ConnectGatewaysAsync(token).ConfigureAwait(false);
+            ThrowIfStopping();
+
+            if (Hosting is not null && !_hostingStarted)
+            {
+                await Hosting.StartAsync(token).ConfigureAwait(false);
+                _hostingStarted = true;
+                ThrowIfStopping(); // started as the stop began: the stop, which waits for this, closes it
+            }
+        }
+        catch (Exception ex)
+        {
+            // The finally lets the caller start again, once this call's registration is cleared: a retry that
+            // registered in between would have its own registration cleared by this call
+            failed = true;
+            error = ex;
+            // A start cut short by a stop says so, whatever the step it was on threw
+            if (_disposedState != 0 && ex is not ObjectDisposedException)
+            {
+                error = new ObjectDisposedException("The bot was stopped while it was starting.", ex);
+                throw error;
+            }
+            throw;
+        }
+        finally
+        {
+            bool mine;
+            StartCleanupHookForTests?.Invoke();
+            lock (_lifecycle)
+            {
+                _startCancel = null;
+                _startRun = null;
+                _startOutcome = null;
+                // Lets the caller start again; what did start stays up, and the retry skips it. Last, so a retry
+                // can only register after this call's own registration is gone
+                if (failed) Volatile.Write(ref _started, 0);
+                mine = _disposedState == 0; // once a stop began, the stop cancels and disposes the token
+            }
+            if (mine) cancel.Dispose();
+            run!.SetResult();
+            // The calls that joined this start end as it did
+            if (error is null)
+            {
+                outcome!.SetResult();
+            }
+            else
+            {
+                outcome!.SetException(error);
+                _ = outcome.Task.Exception; // observed here: with no joiner, nobody else would
+            }
+        }
+    }
+
+    /// <summary>Test hook: runs in StartAsync's finally, before it clears its registration under the lifecycle lock.</summary>
+    internal Action? StartCleanupHookForTests;
+
+    /// <summary>Test hook: runs as stopping begins its wait for running handlers and background work (the cache preload, say); not at all when the stop doesn't wait.</summary>
+    internal Action? StopWaitingForHandlersHookForTests;
+
+    /// <summary>Throws ObjectDisposedException once a stop or dispose has begun.</summary>
+    private void ThrowIfStopping() => ObjectDisposedException.ThrowIf(_disposedState != 0, this);
+
+    /// <summary>The background work that runs once per bot, from the first start until it stops.</summary>
+    private void StartLoops()
+    {
         // Diagnostics: surface missing DM intent early
         if ((_intents & DiscordIntents.DirectMessages) == 0)
         {
             _logger.Log(LogLevel.Warning, "DirectMessages intent is not enabled; MessageCreate will not fire for direct messages (DMs). Enable DiscordIntents.DirectMessages to receive DM events.");
         }
 
-        _rawEventPump = Task.Run(() => PumpRawEventsAsync(_cts.Token), CancellationToken.None);
-        _commandLoop = Task.Run(() => _commandRegistry.RunAsync(_cts.Token), CancellationToken.None);
+        _rawEventPump = Task.Run(() => PumpRawEventsAsync(StopToken), CancellationToken.None);
+        _commandLoop = Task.Run(() => _commandRegistry.RunAsync(StopToken), CancellationToken.None);
         // A bot for one named server registers there at once, without waiting for the gateway to list the server
-        if (_homeServer != 0 && HasAttributeCommands) _commandRegistry.Enqueue(_homeServer);
-        _statsLoop = Task.Run(() => _stats.RunAsync(StatisticsShards, _cts.Token), CancellationToken.None);
+        if (_homeServer != 0)
+        {
+            if (HasAttributeCommands) _commandRegistry.Enqueue(_homeServer);
+            else _commandRegistry.Arrived(_homeServer);
+        }
+        _statsLoop = Task.Run(() => RunStatisticsAsync(StopToken), CancellationToken.None);
 
         // Register ambient provider so consumers can access cached data (both snapshots and live collections).
         // Raw mode keeps no cache, so there is nothing to provide.
         if (!_rawMode)
             DiscordContext.SetProvider(this, _botUser, _cache);
 
-        // Optionally preload caches using REST (runs in background)
+        // Optionally preload caches using REST (runs in background). Tracked, so stopping cancels it and waits for it
+        // before the REST client is disposed, rather than it failing against a disposed client.
         if (!_rawMode && (_preloadGuilds || _preloadChannels || _preloadMembers))
         {
-            _ = Task.Run(() => PreloadAsync(_cts.Token), cancellationToken);
+            if (_coordinator is not null)
+            {
+                // It runs no shard, so no event of any server reaches it to keep a preloaded copy current
+                _logger.Log(LogLevel.Information, "The cache preload options are ignored on a distributed coordinator: it runs no shard, so no server's events reach it.");
+            }
+            else if (_worker is null)
+            {
+                TrackBackgroundTask(() => PreloadAsync(StopToken), "the cache preload");
+            }
+            // A worker's preload starts when its first shard is wired (WireShard): before that it runs no shard
         }
 
         // Generated handlers (if any) are registered during Build() via GeneratedRegistry providers.
+    }
 
-        // Commands are registered per server as servers arrive (OnServerArrivedOrLeft); the global list once, here
-        QueueGlobalList();
-
-        // Start appropriate component based on shard mode
+    /// <summary>Opens the gateway connections for the shard mode. Each step skips what is already running, so a retry is safe.</summary>
+    private async Task ConnectGatewaysAsync(CancellationToken cancellationToken)
+    {
         switch (_shardMode)
         {
-            case ShardMode.SingleProcess when _shardManager != null && _allShards:
+            case ShardMode.SingleProcess when _shardManager is { } manager && _allShards:
             {
-                // Every shard here: the count is the caller's, or Discord's recommendation
-                GatewayBotResponse info = await ReadGatewayBotAsync(cancellationToken).ConfigureAwait(false);
-                int total = _totalShards ?? Math.Max(1, info.Shards);
-                if (SessionStarts is { } logins && logins.Remaining < total)
-                    _logger.Log(LogLevel.Warning, $"Starting {total} shards needs {total} gateway logins, and only {logins.Remaining} are left until {logins.ResetsAt:u}. Shards past that won't log in until then.");
-                await StartShardsAsync(_shardManager, total, cancellationToken).ConfigureAwait(false);
+                await _reshardLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    // Every shard here: the count is the caller's, or Discord's recommendation. A retry keeps the count
+                    // the shards already running use.
+                    GatewayBotResponse info = await ReadGatewayBotAsync(cancellationToken).ConfigureAwait(false);
+                    int running = Volatile.Read(ref _runningTotal);
+                    int total = _totalShards ?? (manager.ShardCount > 0 && running > 0 ? running : Math.Max(1, info.Shards));
+                    int missing = total - manager.ShardCount;
+                    if (SessionStarts is { } logins && logins.Remaining < missing)
+                        _logger.Log(LogLevel.Warning, $"Starting {missing} shards needs {missing} gateway logins, and only {logins.Remaining} are left until {logins.ResetsAt:u}. Shards past that won't log in until then.");
+                    await StartShardsAsync(manager, total, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _reshardLock.Release();
+                }
                 break;
             }
 
-            case ShardMode.SingleProcess when _shardManager != null && _shardId.HasValue && _totalShards.HasValue:
-                _ = RefreshSessionStartsAsync(_cts.Token);
-                // Start specific shard via ShardManager
-                await _shardManager.StartShardAsync(_shardId.Value, _totalShards.Value, cancellationToken).ConfigureAwait(false);
+            case ShardMode.SingleProcess when _shardManager is { } manager && _shardId is { } shardId && _totalShards is { } totalShards:
+                RefreshSessionStartsInBackground();
+                // Start specific shard via ShardManager; a failed one removes itself, so a retry starts it again
+                if (manager.GetShard(shardId) is null)
+                    await manager.StartShardAsync(shardId, totalShards, cancellationToken).ConfigureAwait(false);
                 break;
 
             case ShardMode.Distributed when _coordinator != null:
@@ -992,19 +1470,20 @@ public sealed partial class DiscordBot : IDiscordBot
 
             case ShardMode.Distributed when _worker != null:
                 // Start worker
-                _ = RefreshSessionStartsAsync(_cts.Token);
+                RefreshSessionStartsInBackground();
                 await _worker.StartAsync(cancellationToken).ConfigureAwait(false);
                 break;
 
             default:
                 // Start single gateway
-                _ = RefreshSessionStartsAsync(_cts.Token);
-                if (_singleShard != null)
+                RefreshSessionStartsInBackground();
+                if (_singleShard != null && !_gatewayConnected)
+                {
                     await _singleShard.ConnectAsync(cancellationToken).ConfigureAwait(false);
+                    _gatewayConnected = true;
+                }
                 break;
         }
-
-        if (Hosting is not null) await Hosting.StartAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1016,27 +1495,49 @@ public sealed partial class DiscordBot : IDiscordBot
     /// <summary>The host's way into this bot: every call is counted for the client's server.</summary>
     private sealed class HostBackend(DiscordBot bot) : IHostBackend
     {
+        /// <summary>The bot the host runs in, the sender of the errors its servers raise.</summary>
+        public DiscordBot Bot => bot;
+
         public async Task<RawRestResponse> RestAsync(ulong guildId, HttpMethod method, string route, ReadOnlyMemory<byte> body, string? contentType, string? reason, CancellationToken ct)
         {
             if (guildId != 0) StatisticsCollector.CurrentGuild.Value = guildId;
             return await bot._rest.SendRawAsync(method, route, body, contentType, reason, ct).ConfigureAwait(false);
         }
 
-        public Task GatewayAsync(ulong guildId, int opcode, ReadOnlyMemory<byte> data, CancellationToken ct) => bot.SendRawAsync(guildId, opcode, data, ct);
+        // A hosted client's send waits behind the bot's own, taking turns with other servers (held back: last)
+        public Task GatewayAsync(ulong guildId, int opcode, ReadOnlyMemory<byte> data, CancellationToken ct)
+            => bot.SendGatewayAsync(guildId, opcode, data, bot.Traffic.ClientGatewayTicket(guildId), ct);
 
         public Task<string> ApplicationIdAsync(CancellationToken ct) => bot.GetApplicationIdAsync(ct);
 
         public GuildCommandRegistry Commands => bot._commandRegistry;
 
-        public bool OwnerHandlesComponent(ulong guildId, string customId) => bot._components.Handles(guildId.ToString(CultureInfo.InvariantCulture), customId);
+        public bool OwnerHandlesComponent(ulong guildId, string customId) => bot._components.Handles(guildId.ToString(CultureInfo.InvariantCulture), customId, bot._rest);
     }
 
     /// <summary>
     /// A worker's shard stopped, for example because it moved to another worker: its guilds no longer get
-    /// events on this process, so they leave the cache rather than going stale. Not used in single-process
-    /// mode, where shards only stop when the bot does.
+    /// events on this process, so they leave the cache, the server index and the command registry rather than going stale (a labelled
+    /// server keeps its label). Not used in single-process mode, where shards only stop when the bot does.
     /// </summary>
-    private void ForgetShardGuilds(Shard shard) => _cache.RemoveGuildsForShard(shard.Id, shard.Total);
+    internal void ForgetShardGuilds(Shard shard)
+    {
+        _cache.RemoveGuildsForShard(shard.Id, shard.Total);
+        ForgetServersOfShard(shard.Id, shard.Total);
+        if (_workerShards is { ShardCount: 0 }) Interlocked.CompareExchange(ref _knownTotalShards, 0, shard.Total);
+    }
+
+    /// <summary>
+    /// Forgets the servers of one shard in the command registry and in the server index (a labelled server keeps its
+    /// label). The registry first, while the index still lists them: a server the bot left while its connection was down
+    /// gets no GUILD_DELETE, so without this the registry would keep sending command lists to it on every command change.
+    /// The next GUILD_CREATE of a server that is still there adds it again (and sends its list again, as its hash is gone).
+    /// </summary>
+    private void ForgetServersOfShard(int shardId, int totalShards)
+    {
+        foreach (ulong guildId in _serverIndex.GuildsOfShard(shardId, totalShards)) _commandRegistry.Forget(guildId);
+        _serverIndex.ForgetShard(shardId, totalShards);
+    }
 
     /// <summary>
     /// Connects a shard's gateway events to this bot. ShardManager calls this before the shard
@@ -1044,14 +1545,43 @@ public sealed partial class DiscordBot : IDiscordBot
     /// </summary>
     private void WireShard(Shard shard)
     {
+        Volatile.Write(ref _knownTotalShards, shard.Total);
         shard.Gateway.Identifying += OnIdentifying;
         WireShardConnectionEvents(shard.Gateway, shard.Id);
+        if (_presence is not null)
+        {
+            // A shard that starts after the presence was set (a reshard, a handover, a start after the call) gets it
+            // too: the gateway keeps it for its logins and sends it once the session is ready. The presence is read when the
+            // task runs, not now: a SetPresenceAsync in between has already reached this shard (it is in the manager before
+            // ShardCreated), and the older presence must not replace it. It is read again after each send: a SetPresenceAsync
+            // that came between the read and the send has reached this shard too, and the send must not leave the older one.
+            CancellationToken stopping = StopToken;
+            TrackBackgroundTask(async () =>
+            {
+                PresenceSetting? sent = null;
+                while (_presence is { } presence && !ReferenceEquals(presence, sent))
+                {
+                    sent = presence;
+                    await shard.Gateway.UpdatePresenceAsync(presence.Status, presence.Activities, presence.Since, presence.Afk, stopping).ConfigureAwait(false);
+                }
+            }, "the presence of a new shard");
+        }
+        // A worker preloads once, when its first shard exists: before that it runs no shard and would keep no server. It keeps
+        // the servers of the shards it runs by the time the server list has been read; the servers of a shard it is given
+        // later are filled by their GUILD_CREATE, and their members are not preloaded.
+        if (_worker is not null && !_rawMode && (_preloadGuilds || _preloadChannels || _preloadMembers) && Interlocked.Exchange(ref _workerPreloadStarted, 1) == 0)
+        {
+            TrackBackgroundTask(() => PreloadAsync(StopToken), "the cache preload");
+        }
         int rawShardId = shard.Id;
         shard.Gateway.RawDispatch += (name, data, seq) => OnRawDispatch(rawShardId, name, data, seq);
         if (_rawMode)
         {
             // Raw mode: connection lifecycle and interactions only, so handlers run. No other typed events, so nothing reaches the cache.
+            // The bot's own user (from READY) is kept, so BotUser and IsCurrentBot work.
             shard.Gateway.InteractionCreate += OnInteractionCreate;
+            shard.Gateway.UserUpdate += OnRawModeBotUser;
+            shard.Gateway.SessionReset += (_, _) => ForgetServersOfShard(shard.Id, shard.Total);
             shard.Gateway.Connected += OnConnected;
             shard.Gateway.SessionResumed += OnSessionResumed;
             shard.Gateway.Disconnected += OnDisconnected;
@@ -1079,7 +1609,11 @@ public sealed partial class DiscordBot : IDiscordBot
             OnMessageReactionAdd, OnMessageReactionRemove, OnMessageReactionRemoveAll, OnMessageReactionRemoveEmoji,
             OnSessionResumed,
             // A reset session on one shard only makes that shard's guilds stale
-            (_, _) => _cache.RemoveGuildsForShard(shard.Id, shard.Total));
+            (_, _) =>
+            {
+                _cache.RemoveGuildsForShard(shard.Id, shard.Total);
+                ForgetServersOfShard(shard.Id, shard.Total);
+            });
         WireThreadAndPinEvents(shard.Gateway);
     }
 
@@ -1092,62 +1626,139 @@ public sealed partial class DiscordBot : IDiscordBot
     }
 
     /// <summary>
-    /// Stops the bot and disposes of resources.
+    /// Stops the bot and disposes of resources: the same as DisposeAsync. A StartAsync still running is cancelled and
+    /// waited for first (up to 10 seconds), and a shard-count change waiting to start shards is cancelled. Queued
+    /// messages are sent (for up to 10 seconds) and slow mode the library turned on is put back, then the connections
+    /// close cleanly. Every step runs
+    /// even if one before it fails; failures are logged and raised through DiscordEvents.Error, never thrown.
+    /// A second call waits for the first to finish. Called from inside one of this bot's own handlers, don't await
+    /// it there: stopping waits for running handlers (up to 30 seconds), so it would wait for itself.
     /// Example: await bot.StopAsync();
     /// </summary>
-    public async Task StopAsync()
+    public Task StopAsync() => DisposeAsync().AsTask();
+
+    /// <summary>The waits for each background loop and for running handlers when the bot stops.</summary>
+    private static readonly TimeSpan LoopStopWait = TimeSpan.FromSeconds(10), HandlerStopWait = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Everything stopping does, in order. Never throws: each step catches and logs its own failure, so a step that
+    /// fails (or an app's handler that throws while it runs) can't skip the steps after it, such as closing the gateway.
+    /// </summary>
+    private async Task ShutdownAsync()
     {
+        // Close hosted clients first, so they stop sending, then send what is queued and put back
+        // any slow mode the library turned on, while REST still works
+        if (Hosting is not null)
+            await ShutdownStepAsync("stop the host cleanly", async () => await Hosting.DisposeAsync().ConfigureAwait(false)).ConfigureAwait(false);
+        await ShutdownStepAsync("send every queued message", () => _messageQueues.StopAsync(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+        await ShutdownStepAsync("put back slow mode in every channel", () => Traffic.RestoreAllAsync()).ConfigureAwait(false);
+
+        if (_onProviderAdded is not null) GeneratedRegistry.ProviderAdded -= _onProviderAdded;
+        if (_onOwnerHandlerAdded is not null) OwnerEventRegistry.Added -= _onOwnerHandlerAdded;
+        await ShutdownStepAsync("cancel the bot's background work", () => _cts.CancelAsync()).ConfigureAwait(false);
+        _rawEvents.Writer.TryComplete(); // queued raw events that haven't run are dropped
+
+        // Each loop ends on cancellation; the wait is capped in case the stop was called from inside one of them
+        await ShutdownStepAsync("end the raw event loop", () => WaitAsync(_rawEventPump, LoopStopWait)).ConfigureAwait(false);
+        await ShutdownStepAsync("end the statistics loop", () => WaitAsync(_statsLoop, LoopStopWait)).ConfigureAwait(false);
+        await ShutdownStepAsync("end the command registration loop", () => WaitAsync(_commandLoop, LoopStopWait)).ConfigureAwait(false);
+
+        // Close every connection cleanly, so Discord ends the sessions now; only if the bot was started
+        if (Volatile.Read(ref _loopsStarted) == 1)
+        {
+            if (_gateway is { } gateway)
+                await ShutdownStepAsync("close the gateway connection", () => gateway.DisconnectAsync()).ConfigureAwait(false);
+            if (_shardManager is { } manager)
+                await ShutdownStepAsync("close the shards", () => StopShardsAsync(manager)).ConfigureAwait(false);
+            if (_coordinator is { } coordinator)
+                await ShutdownStepAsync("stop the coordinator", () => coordinator.StopAsync()).ConfigureAwait(false);
+            if (_worker is { } worker)
+                await ShutdownStepAsync("stop the worker", () => worker.StopAsync()).ConfigureAwait(false);
+        }
+
+        Task[] pending = _fireAndForgetTasks.Keys.ToArray();
+        if (pending.Length > 0)
+        {
+            await ShutdownStepAsync("wait for running handlers", () =>
+            {
+                StopWaitingForHandlersHookForTests?.Invoke();
+                return Task.WhenAll(pending).WaitAsync(HandlerStopWait);
+            }).ConfigureAwait(false);
+        }
+
+        DisposeQuietly(_singleShard);
+        DisposeQuietly(_gateway);
+        DisposeQuietly(_shardManager);
+        DisposeQuietly(_coordinator);
+        DisposeQuietly(_worker);
+        DisposeQuietly(_rest);
+        DisposeQuietly(_http);
+        DisposeQuietly(_cts);
+        DiscordContext.ClearProvider(this); // the context goes back to a bot started before this one that still runs
+        // The cache's entities keep working through this bot's operations, which now report it disposed
+        _logger.Logged -= _onLoggerLogged;
+        _handlers.Close();
+    }
+
+    private static Task WaitAsync(Task? loop, TimeSpan wait) => loop is null ? Task.CompletedTask : loop.WaitAsync(wait);
+
+    /// <summary>
+    /// Closes every shard once no shard start is running: StartAsync's and RestartWithShardCountAsync's starts hold the
+    /// reshard lock, and both were cancelled before this (the bot's token), so they end first and start no shard after
+    /// the close. If one doesn't let go within the loop wait, the shards are closed anyway.
+    /// </summary>
+    private async Task StopShardsAsync(ShardManager manager)
+    {
+        bool locked = await _reshardLock.WaitAsync(LoopStopWait).ConfigureAwait(false);
+        if (!locked) _logger.Log(LogLevel.Warning, "Stopping: a shard start didn't end in time, so the shards are closed while it runs.");
         try
         {
-            // Close hosted clients first, so they stop sending, then send what is queued and put back
-            // any slow mode the library turned on, while REST still works
-            if (Hosting is not null)
-            {
-                try { await Hosting.DisposeAsync().ConfigureAwait(false); }
-                catch (Exception ex) { _logger.Log(LogLevel.Error, "Couldn't stop the host cleanly.", ex); }
-            }
-            try { await _messageQueues.StopAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
-            catch (Exception ex) { _logger.Log(LogLevel.Error, "Couldn't send every queued message.", ex); }
-            try { await Traffic.RestoreAllAsync().ConfigureAwait(false); }
-            catch (Exception ex) { _logger.Log(LogLevel.Error, "Couldn't put back slow mode in every channel.", ex); }
-
-            await _cts.CancelAsync();
-            if (_rawEventPump is { } pump)
-                await pump.ConfigureAwait(false); // ends on cancellation; queued raw events are dropped
-            if (_statsLoop is { } statsLoop)
-                await statsLoop.ConfigureAwait(false);
-            if (_commandLoop is { } commandLoop)
-                await commandLoop.ConfigureAwait(false);
-
-            if (_gateway != null)
-                await _gateway.DisconnectAsync().ConfigureAwait(false);
-
-            if (_shardManager != null)
-            {
-                // Close every shard cleanly, like the single gateway above, so Discord ends the sessions now
-                await _shardManager.StopAllAsync().ConfigureAwait(false);
-                _shardManager.Dispose();
-                _shardManager = null;
-            }
-
-            if (_coordinator != null)
-                await _coordinator.StopAsync().ConfigureAwait(false);
-
-            if (_worker != null)
-                await _worker.StopAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            DiscordEvents.RaiseError(this, ex);
+            await manager.StopAllAsync().ConfigureAwait(false);
         }
         finally
         {
-            await DisposeAsync();
+            if (locked) _reshardLock.Release();
+        }
+    }
+
+    /// <summary>One step of stopping: a failure is logged and reported, and stopping goes on.</summary>
+    private async Task ShutdownStepAsync(string what, Func<Task> step)
+    {
+        try
+        {
+            await step().ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _logger.Log(LogLevel.Warning, $"Stopping: couldn't {what} in time, so the bot stops without waiting for it.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.Log(LogLevel.Error, $"Stopping: couldn't {what}: {ex.Message}", ex);
+            ReportError(ex);
+        }
+        catch (OperationCanceledException)
+        {
+            // A loop or handler that ended by cancellation stopped as it should
+        }
+    }
+
+    private void DisposeQuietly(IDisposable? resource)
+    {
+        try
+        {
+            resource?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            _logger.Log(LogLevel.Error, $"Stopping: disposing {resource!.GetType().Name} failed: {ex.Message}", ex);
         }
     }
 
     /// <summary>
-    /// Sends these servers' command lists now, the commands registered per server (PerServer, [ServerList], ForServer).
+    /// Sends these servers' command lists now, the commands registered per server (PerServer, [ServerList], ForServer)
+    /// that apply to each one. A server with none gets an empty list, which removes server commands left there by an
+    /// earlier version or setting; global commands are not touched.
     /// Not needed in normal use: each server's list is sent as it arrives, and again when its commands change.
     /// Example: await bot.SyncSlashCommandsAsync(new[] { "123456789012345678" });
     /// </summary>
@@ -1179,13 +1790,18 @@ public sealed partial class DiscordBot : IDiscordBot
     /// Sends the bot's global command list now: the commands registered globally (Global, [Global],
     /// [UserInstallable]). Not needed in normal use: the list is sent at start, and again when commands change.
     /// Discord can take up to an hour to show a change. A bot for one server (ForServer) has no global list.
+    /// Throws InvalidOperationException when the bot has no generated commands at all and never sent a list (no
+    /// generator is referenced); once a list was sent, removing the last commands and calling this sends the empty list.
     /// Example: await bot.SyncGlobalCommandsAsync();
     /// </summary>
     public async Task SyncGlobalCommandsAsync(CancellationToken ct = default)
     {
         if (_homeServer != 0)
             throw new InvalidOperationException($"This bot is for server {_homeServer} only (ForServer), so it has no global commands.");
-        if (ManifestSnapshot().Length == 0)
+        // With no commands left, the list is still sent when this bot sent one before (as the automatic path does), which
+        // takes the removed commands off Discord. With none ever sent, there is nothing to remove, and an empty list
+        // would wipe global commands the generator never made, which is what a missing generator looks like.
+        if (ManifestSnapshot().Length == 0 && !Volatile.Read(ref _globalSent))
             throw new InvalidOperationException("No generated command manifests were found. Ensure the source generator is referenced in the application project.");
         RawRestResponse reply = (await SyncGlobalListAsync(force: true, ct).ConfigureAwait(false))!;
         if (reply.StatusCode != 200)
@@ -1215,19 +1831,21 @@ public sealed partial class DiscordBot : IDiscordBot
         => _runtimeCommands.MapCommand(RealGuild(guildId), path, ToCommandHandler(handler, autoDefer, ephemeral, checks));
 
     /// <summary>
-    /// Runs a handler for a user-menu or message-menu command (right-click menu) in every server, found by its name.
-    /// The clicked user or message is in ctx.
+    /// Runs a handler for a user-menu or message-menu command (right-click menu) in every server, found by its kind and
+    /// name: Discord keeps names per kind, so a user menu, a message menu and a slash command may share a name and
+    /// each has its own handler. The clicked user or message is in ctx.
+    /// Example: bot.MapMenuCommand(MenuCommandType.User, "Report", async (ctx, ct) => await ctx.FollowupAsync("Reported."));
     /// </summary>
-    public IDisposable MapMenuCommand(string name, Func<InteractionContext, CancellationToken, ValueTask> handler, bool autoDefer = true, bool ephemeral = false, IReadOnlyList<CommandCheck>? checks = null)
-        => _runtimeCommands.MapMenu(0, name, ToCommandHandler(handler, autoDefer, ephemeral, checks));
+    public IDisposable MapMenuCommand(MenuCommandType type, string name, Func<InteractionContext, CancellationToken, ValueTask> handler, bool autoDefer = true, bool ephemeral = false, IReadOnlyList<CommandCheck>? checks = null)
+        => _runtimeCommands.MapMenu(0, type, name, ToCommandHandler(handler, autoDefer, ephemeral, checks));
 
     /// <summary>Runs a handler for a user-menu or message-menu command in one server only. See <see cref="MapMenuCommand"/>.</summary>
-    public IDisposable MapGuildMenuCommand(ulong guildId, string name, Func<InteractionContext, CancellationToken, ValueTask> handler, bool autoDefer = true, bool ephemeral = false, IReadOnlyList<CommandCheck>? checks = null)
-        => _runtimeCommands.MapMenu(RealGuild(guildId), name, ToCommandHandler(handler, autoDefer, ephemeral, checks));
+    public IDisposable MapGuildMenuCommand(ulong guildId, MenuCommandType type, string name, Func<InteractionContext, CancellationToken, ValueTask> handler, bool autoDefer = true, bool ephemeral = false, IReadOnlyList<CommandCheck>? checks = null)
+        => _runtimeCommands.MapMenu(RealGuild(guildId), type, name, ToCommandHandler(handler, autoDefer, ephemeral, checks));
 
     /// <summary>
     /// Suggests values while the user types in an option marked for autocomplete, in every server.
-    /// Return up to 25 choices; Discord ignores the rest.
+    /// Return up to 25 choices; the library sends the first 25.
     /// Example: bot.MapAutocomplete("color", "name", (ctx, ct) => ValueTask.FromResult&lt;IEnumerable&lt;CommandChoice&gt;&gt;([CommandChoice.Create("Red", "red")]));
     /// </summary>
     public IDisposable MapAutocomplete(string path, string option, Func<InteractionContext, CancellationToken, ValueTask<IEnumerable<CommandChoice>>> handler)
@@ -1239,7 +1857,11 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// Runs a handler for buttons, select menus and modals whose custom ID starts with the prefix, in every server.
-    /// The longest matching prefix wins. Buttons are acknowledged first unless autoDefer is false.
+    /// The longest matching prefix wins. Unless autoDefer is false, everything is acknowledged first: buttons, select
+    /// menus and modals opened from a message's button or menu get a deferred update of that message, and modals opened
+    /// from a command get a "thinking" reply the handler's answer replaces. With ephemeral, all of them get a private
+    /// "thinking" reply. A prefix is at most 100 characters, Discord's longest custom ID, and can't start with "sdn~":
+    /// the library's own interactive buttons use those.
     /// Example: bot.MapComponent("vote:", async (ctx, ct) => await ctx.FollowupAsync("Counted!", ephemeral: true));
     /// </summary>
     public IDisposable MapComponent(string customIdPrefix, Func<InteractionContext, CancellationToken, ValueTask> handler, bool autoDefer = true, bool ephemeral = false, IReadOnlyList<CommandCheck>? checks = null)
@@ -1307,6 +1929,7 @@ public sealed partial class DiscordBot : IDiscordBot
     /// </summary>
     public Task<DiscordMessage?> SendMessageAsync(string channelId, string content, EmbedBuilder? embed = null, CancellationToken ct = default)
     {
+        RestRoute.CheckId(channelId);
         CreateMessageRequest payload = new()
         {
             content = content,
@@ -1332,6 +1955,7 @@ public sealed partial class DiscordBot : IDiscordBot
     /// </summary>
     public Task<DiscordMessage?> SendMessageAsync(string channelId, MessageBuilder builder, CancellationToken ct = default)
     {
+        RestRoute.CheckId(channelId);
         MessagePayload payload = builder.Build();
         var files = builder.GetFiles();
 
@@ -1379,6 +2003,7 @@ public sealed partial class DiscordBot : IDiscordBot
     /// </summary>
     public Task<DiscordMessage?> SendAttachmentAsync(string channelId, string content, string fileName, ReadOnlyMemory<byte> data, EmbedBuilder? embed = null, CancellationToken ct = default)
     {
+        RestRoute.CheckId(channelId);
         CreateMessageRequest payload = new()
         {
             content = content,
@@ -1402,15 +2027,27 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// Gets a guild by id.
+    /// A server this process doesn't run (its shard belongs to another worker, or to another process of a
+    /// <c>WithSharding(id, total)</c> setup) is always read from Discord and never kept: no event of it reaches this process
+    /// to refresh or remove a cached copy. A distributed coordinator runs no shard, and a worker none before its first
+    /// shard exists, so they keep no server either.
     /// Example: var guild = await bot.GetGuildAsync(guildId);
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve the guild from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve the guild from cache first (default: true), for a server this process runs. If false, always fetches from Discord API.</param>
     public async ValueTask<DiscordGuild?> GetGuildAsync(string guildId, CancellationToken ct = default, bool useCache = true)
     {
-        if (useCache && ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id) && _cache.TryGetGuild(id, out DiscordGuild cachedGuild))
+        RestRoute.CheckId(guildId);
+        bool parsed = ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id);
+        if (useCache && parsed && RunsShardOf(id) && _cache.TryGetGuild(id, out DiscordGuild cachedGuild))
             return cachedGuild;
+        long removals = _cache.RemovalStamp;
+        long changes = ChangeStampOf(guildId);
         var guild = await _rest.GetAsync<DiscordGuild>($"/guilds/{guildId}", ct).ConfigureAwait(false);
-        return guild is null ? null : _cache.UpsertGuild(guild);
+        if (guild is null) return null;
+        // Decided again after the wait: the shard may have stopped meanwhile, a server removed meanwhile stays removed, and an
+        // event of the server meanwhile (GUILD_UPDATE, a role event) is newer than the answer, which then isn't stored. A server
+        // that isn't kept is bound with its roles' Guild set, as a kept one is.
+        return parsed && RunsShardOf(id) ? _cache.UpsertRestGuild(guild, removals, changes) : _cache.BindUnstored(guild);
     }
 
     /// <summary>
@@ -1422,25 +2059,28 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// Gets channels of a guild.
+    /// The cache is used and refreshed only for a server this process runs (and has cached); for any other server the
+    /// channels are always read from Discord and never kept.
     /// Example: var channels = await bot.GetGuildChannelsAsync(guildId);
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve channels from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve channels from cache first (default: true), for a server this process runs. If false, always fetches from Discord API.</param>
     public async ValueTask<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(string guildId, CancellationToken ct = default, bool useCache = true)
     {
-        if (useCache && ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id))
+        RestRoute.CheckId(guildId);
+        bool parsed = ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id);
+        if (useCache && parsed && RunsShardOf(id))
         {
             var cached = _cache.GetLiveChannels(id);
             if (cached != null && cached.Count > 0)
                 return cached;
         }
 
-        var result = await _rest.GetAsync<DiscordChannel[]>($"/guilds/{guildId}/channels", ct);
-        if (result != null)
-        {
-            // Update cache with fresh data
-            if (ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong guildIdUlong))
-                _cache.SetChannels(guildIdUlong, result);
-        }
+        long changes = parsed ? _cache.ChangeStamp(id) : 0;
+        var result = await _rest.GetAsync<DiscordChannel[]>($"/guilds/{guildId}/channels", ct).ConfigureAwait(false);
+        // Update cache with fresh data, if the server is still one this process runs (and cached: the cache checks), and
+        // no event changed its channels, roles or members meanwhile: the list is then older than the event
+        if (result != null && parsed && RunsShardOf(id))
+            _cache.SetChannelsFromRest(id, result, changes);
         return result ?? [];
     }
 
@@ -1460,37 +2100,55 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// Gets roles of a guild.
+    /// The cache is used and refreshed only for a server this process runs (and has cached); for any other server the
+    /// roles are always read from Discord and never kept.
     /// Example: var roles = await bot.GetGuildRolesAsync(guildId);
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve roles from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve roles from cache first (default: true), for a server this process runs. If false, always fetches from Discord API.</param>
     public async ValueTask<IEnumerable<DiscordRole>> GetGuildRolesAsync(string guildId, CancellationToken ct = default, bool useCache = true)
     {
-        if (useCache && ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id) && _cache.TryGetGuild(id, out DiscordGuild guild) && guild.Roles != null && guild.Roles.Length > 0)
+        RestRoute.CheckId(guildId);
+        if (useCache && ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id) && RunsShardOf(id) && _cache.TryGetGuild(id, out DiscordGuild guild) && guild.Roles != null && guild.Roles.Length > 0)
         {
             return guild.Roles;
         }
 
-        var result = await _rest.GetAsync<DiscordRole[]>($"/guilds/{guildId}/roles", ct);
+        long changes = ChangeStampOf(guildId);
+        var result = await _rest.GetAsync<DiscordRole[]>($"/guilds/{guildId}/roles", ct).ConfigureAwait(false);
         if (result != null)
         {
             foreach (var role in result)
             {
-                AttachRoleToGuild(role, guildId);
+                AttachRoleToGuild(role, guildId, changes);
             }
         }
         return result ?? [];
     }
 
+    /// <summary>The cache's change stamp of a server (see <see cref="EntityCache.ChangeStamp"/>), read before a REST call; 0 for an ID that isn't a number.</summary>
+    private long ChangeStampOf(string guildId)
+        => ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id) ? _cache.ChangeStamp(id) : 0;
+
     /// <summary>
-    /// Discord's role payloads don't name their guild, so set it here and refresh the cache.
+    /// Discord's role payloads don't name their guild, so set it here and refresh the cache. The cached server is the
+    /// role's Guild; without one the role gets an empty stand-in server bound to this bot, so its helpers act through this
+    /// bot. Nothing is kept for a server this process doesn't run (no event of it would refresh it), nor when an event
+    /// changed the server's channels, roles or members since <paramref name="changes"/> was read (the role may be one the
+    /// event deleted). Raw mode keeps no cache and gives no entity a Guild, so the role's Guild stays unset there.
     /// </summary>
-    private DiscordRole? AttachRoleToGuild(DiscordRole? role, string guildId)
+    private DiscordRole? AttachRoleToGuild(DiscordRole? role, string guildId, long changes)
     {
-        if (role is null || !ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id))
+        if (role is null || _cache.Disabled || !ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id))
             return role;
 
-        role.Guild = _cache.TryGetGuild(id, out DiscordGuild guild) ? guild : new DiscordGuild { Id = id, Name = string.Empty };
-        _cache.UpsertRole(id, role);
+        if (!RunsShardOf(id))
+        {
+            role.Guild = ContextOperations.Bind(new DiscordGuild { Id = id, Name = string.Empty });
+            return role;
+        }
+
+        role.Guild = _cache.TryGetGuild(id, out DiscordGuild guild) ? guild : ContextOperations.Bind(new DiscordGuild { Id = id, Name = string.Empty });
+        _cache.UpsertRestRole(id, role, changes);
         return role;
     }
 
@@ -1509,14 +2167,16 @@ public sealed partial class DiscordBot : IDiscordBot
         => GetGuildRolesAsync(guild.Id, ct, useCache);
 
     /// <summary>
-    /// Lists members of a guild with pagination support.
+    /// Lists members of a guild with pagination support. <paramref name="after"/> is the ID of the last member of the page
+    /// before (digits only; 0 is allowed, as in Discord's default). Each member's Guild is set from the cache, or read from
+    /// Discord when it isn't cached (not in raw mode, which keeps no cache); a failure of that read doesn't lose the page.
     /// Example: var members = await bot.ListGuildMembersAsync(guildId, limit: 100);
     /// </summary>
     public async Task<IEnumerable<DiscordMember>> ListGuildMembersAsync(string guildId, int limit = 1000, string? after = null, CancellationToken ct = default)
     {
         if (limit is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(limit));
-        string route = $"/guilds/{guildId}/members?limit={limit}" + (after is null ? string.Empty : $"&after={after}");
-        var result = await _rest.GetAsync<DiscordMember[]>(route, ct);
+        string route = $"/guilds/{RestRoute.CheckId(guildId)}/members?limit={limit}" + (after is null ? string.Empty : $"&after={RestRoute.CheckCursor(after)}");
+        var result = await _rest.GetAsync<DiscordMember[]>(route, ct).ConfigureAwait(false);
 
         if (result is null || result.Length == 0) return [];
 
@@ -1526,10 +2186,20 @@ public sealed partial class DiscordBot : IDiscordBot
         {
             guild = cachedGuild;
         }
-        else
+        else if (_cache?.Disabled != true)
         {
-            guild = await GetGuildAsync(guildId, ct);
+            // Only Guild on the members needs it: the page that was read isn't lost when this call fails
+            try
+            {
+                guild = await GetGuildAsync(guildId, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.Log(LogLevel.Warning, $"Couldn't read server {guildId} to set it on its members: {LogText.Body(ex.Message)}");
+            }
         }
+        // Raw mode keeps no cache, so the fetch would cost a large REST call per page and only fill Guild:
+        // the members come back without it, as every other entity does there
 
         // Populate Guild property on each member (Discord API doesn't return this)
         if (guild is not null)
@@ -1561,6 +2231,8 @@ public sealed partial class DiscordBot : IDiscordBot
     /// <param name="ct">Cancellation token</param>
     public Task SetChannelPermissionAsync(string channelId, string targetId, int type, ulong allow, ulong deny, CancellationToken ct = default)
     {
+        RestRoute.CheckId(channelId);
+        RestRoute.CheckId(targetId);
         var payload = new ChannelPermissionOverrideRequest { type = type, allow = allow.ToString(CultureInfo.InvariantCulture), deny = deny.ToString(CultureInfo.InvariantCulture) };
         return _rest.PutChannelPermissionAsync(channelId, targetId, payload, ct);
     }
@@ -1591,8 +2263,9 @@ public sealed partial class DiscordBot : IDiscordBot
             hoist = hoist,
             mentionable = mentionable
         };
+        long changes = ChangeStampOf(guildId);
         DiscordRole? role = await _rest.PostGuildRoleAsync<DiscordRole>(guildId, payload, ct).ConfigureAwait(false);
-        return AttachRoleToGuild(role, guildId);
+        return AttachRoleToGuild(role, guildId, changes);
     }
 
     /// <summary>
@@ -1615,8 +2288,9 @@ public sealed partial class DiscordBot : IDiscordBot
             hoist = hoist,
             mentionable = mentionable
         };
+        long changes = ChangeStampOf(guildId);
         DiscordRole? role = await _rest.PatchGuildRoleAsync<DiscordRole>(guildId, roleId, payload, ct).ConfigureAwait(false);
-        return AttachRoleToGuild(role, guildId);
+        return AttachRoleToGuild(role, guildId, changes);
     }
 
     /// <summary>
@@ -1628,49 +2302,68 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// Moves several channels in one request. Requires the Manage Channels permission.
-    /// Discord allows only one entry per request to move a channel into another category.
+    /// Discord allows only one entry per request to change a channel's category: into another category, or out of its
+    /// category with ParentId ChannelPosition.NoCategory. <paramref name="reason"/> goes to the server's audit log.
     /// Example: await bot.ModifyChannelPositionsAsync(guildId, [new ChannelPosition(rulesId, Position: 0), new ChannelPosition(chatId, Position: 1)]);
     /// </summary>
-    public Task ModifyChannelPositionsAsync(ulong guildId, IEnumerable<ChannelPosition> positions, CancellationToken ct = default)
+    public Task ModifyChannelPositionsAsync(ulong guildId, IEnumerable<ChannelPosition> positions, CancellationToken ct = default, string? reason = null)
     {
         ArgumentNullException.ThrowIfNull(positions);
-        ChannelPositionRequest[] payload = positions.Select(static p => new ChannelPositionRequest
-        {
-            id = p.ChannelId.ToString(CultureInfo.InvariantCulture),
-            position = p.Position,
-            lock_permissions = p.LockPermissions,
-            parent_id = p.ParentId?.ToString(CultureInfo.InvariantCulture)
-        }).ToArray();
-
-        if (payload.Length == 0)
+        ChannelPosition[] entries = [.. positions];
+        if (entries.Length == 0)
             throw new ArgumentException("Provide at least one channel.", nameof(positions));
-        if (payload.Count(static p => p.parent_id is not null) > 1)
-            throw new ArgumentException("Discord allows only one channel per request to move into another category.", nameof(positions));
+        if (Array.Exists(entries, static p => p is null))
+            throw new ArgumentException("A channel position is null.", nameof(positions));
+        if (entries.Count(static p => p.ParentId is not null) > 1)
+            throw new ArgumentException("Discord allows only one channel per request to change its category.", nameof(positions));
 
-        return _rest.PatchAsync($"/guilds/{guildId.ToString(CultureInfo.InvariantCulture)}/channels", payload, ct);
+        // Written by hand: parent_id is sent as null to take a channel out of its category and left out to keep it,
+        // which the serializer's options (nulls left out) can't express
+        System.Buffers.ArrayBufferWriter<byte> body = new();
+        using (Utf8JsonWriter writer = new(body))
+        {
+            writer.WriteStartArray();
+            foreach (ChannelPosition p in entries)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("id", p.ChannelId.ToString(CultureInfo.InvariantCulture));
+                if (p.Position is { } position) writer.WriteNumber("position", position);
+                if (p.LockPermissions is { } lockPermissions) writer.WriteBoolean("lock_permissions", lockPermissions);
+                if (p.ParentId == ChannelPosition.NoCategory) writer.WriteNull("parent_id");
+                else if (p.ParentId is { } parent) writer.WriteString("parent_id", parent.ToString(CultureInfo.InvariantCulture));
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+        }
+
+        return _rest.PatchJsonAsync($"/guilds/{guildId.ToString(CultureInfo.InvariantCulture)}/channels", body.WrittenMemory, ct, reason);
     }
 
     /// <summary>
     /// Moves several roles in one request and returns all of the guild's roles. Requires the Manage Roles permission.
+    /// <paramref name="reason"/> goes to the server's audit log.
     /// Example: var roles = await bot.ModifyRolePositionsAsync(guildId, [new RolePosition(modId, 5), new RolePosition(memberId, 4)]);
     /// </summary>
-    public async Task<IReadOnlyList<DiscordRole>> ModifyRolePositionsAsync(ulong guildId, IEnumerable<RolePosition> positions, CancellationToken ct = default)
+    public async Task<IReadOnlyList<DiscordRole>> ModifyRolePositionsAsync(ulong guildId, IEnumerable<RolePosition> positions, CancellationToken ct = default, string? reason = null)
     {
         ArgumentNullException.ThrowIfNull(positions);
-        RolePositionRequest[] payload = positions.Select(static p => new RolePositionRequest
+        RolePosition[] entries = [.. positions];
+        if (entries.Length == 0)
+            throw new ArgumentException("Provide at least one role.", nameof(positions));
+        if (Array.Exists(entries, static p => p is null))
+            throw new ArgumentException("A role position is null.", nameof(positions));
+        RolePositionRequest[] payload = entries.Select(static p => new RolePositionRequest
         {
             id = p.RoleId.ToString(CultureInfo.InvariantCulture),
             position = p.Position
         }).ToArray();
 
-        if (payload.Length == 0)
-            throw new ArgumentException("Provide at least one role.", nameof(positions));
-
         string id = guildId.ToString(CultureInfo.InvariantCulture);
-        DiscordRole[]? roles = await _rest.PatchAsync<DiscordRole[]>($"/guilds/{id}/roles", payload, ct).ConfigureAwait(false);
+        long changes = ChangeStampOf(id);
+        DiscordRole[]? roles = await _rest.PatchAsync<DiscordRole[]>($"/guilds/{id}/roles", payload, ct, reason).ConfigureAwait(false);
         if (roles is null) return [];
         foreach (DiscordRole role in roles)
-            AttachRoleToGuild(role, id);
+            AttachRoleToGuild(role, id, changes);
         return roles;
     }
 
@@ -1795,7 +2488,7 @@ public sealed partial class DiscordBot : IDiscordBot
         if (limit is < 1 or > 100)
             throw new ArgumentOutOfRangeException(nameof(limit), "Limit must be between 1 and 100");
 
-        var result = await _rest.GetChannelMessagesAsync<DiscordMessage[]>(channelId, limit, before, after, ct);
+        var result = await _rest.GetChannelMessagesAsync<DiscordMessage[]>(channelId, limit, before, after, ct).ConfigureAwait(false);
         return result ?? [];
     }
 
@@ -1829,6 +2522,8 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// Edits a message using a MessageBuilder. Supports file attachments, embeds, and components.
+    /// The builder's mention settings (WithNoMentions, WithMention and the rest) and its flags (such as Components V2)
+    /// go with the edit; without mention settings Discord parses the new text with its default allowances.
     /// Only works on messages sent by the bot.
     /// Example: await bot.EditMessageAsync(channelId, messageId, new MessageBuilder().WithContent("Updated").AddFile("chart.png", bytes));
     /// </summary>
@@ -1845,7 +2540,9 @@ public sealed partial class DiscordBot : IDiscordBot
                 content = payload.content,
                 embeds = payload.embeds,
                 components = payload.components,
-                attachments = payload.attachments
+                attachments = payload.attachments,
+                allowed_mentions = payload.allowed_mentions,
+                flags = payload.flags
             };
             return await _rest.PatchMultipartAsync<DiscordMessage>(
                 $"/channels/{channelId}/messages/{messageId}", request, files!, ct).ConfigureAwait(false);
@@ -1856,7 +2553,9 @@ public sealed partial class DiscordBot : IDiscordBot
             content = payload.content,
             embeds = payload.embeds,
             components = payload.components,
-            attachments = payload.attachments
+            attachments = payload.attachments,
+            allowed_mentions = payload.allowed_mentions,
+            flags = payload.flags
         };
         return await _rest.PatchMessageAsync<DiscordMessage>(
             channelId.ToString(CultureInfo.InvariantCulture), messageId.ToString(CultureInfo.InvariantCulture), editPayload, ct).ConfigureAwait(false);
@@ -1876,11 +2575,13 @@ public sealed partial class DiscordBot : IDiscordBot
     /// Messages within a minute of that limit are treated as too old too, to allow for clock differences.
     /// A single remaining message is deleted on its own. Batches are sent in order, and an error stops the rest:
     /// if earlier batches already deleted messages, a <see cref="BulkOperationException{TResult}"/> says which were
-    /// deleted and which weren't tried.
+    /// deleted and which weren't: the batch that failed (or was cancelled) and the ones after it. The same exception
+    /// reports a cancellation after the first batch.
     /// Example: BulkDeleteResult result = await bot.BulkDeleteMessagesAsync(channelId, new[] { msgId1, msgId2, msgId3 });
     /// </summary>
     public async Task<BulkDeleteResult> BulkDeleteMessagesAsync(string channelId, string[] messageIds, CancellationToken ct = default)
     {
+        RestRoute.CheckId(channelId);
         ArgumentNullException.ThrowIfNull(messageIds);
         // Bulk work waits behind calls people are waiting for
         using IDisposable priority = Traffic.UsePriority(RestPriority.Low);
@@ -2008,7 +2709,7 @@ public sealed partial class DiscordBot : IDiscordBot
     {
         if (limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit), "Limit must be between 1 and 100");
         string encoded = Uri.EscapeDataString(emoji);
-        var result = await _rest.GetReactionsAsync<DiscordUser[]>(channelId, messageId, encoded, limit, ct);
+        var result = await _rest.GetReactionsAsync<DiscordUser[]>(channelId, messageId, encoded, limit, ct).ConfigureAwait(false);
         return result ?? [];
     }
 
@@ -2134,19 +2835,25 @@ public sealed partial class DiscordBot : IDiscordBot
     public Task<DiscordBan?> GetGuildBanAsync(ulong guildId, ulong userId, CancellationToken ct = default)
         => _rest.GetGuildBanAsync(guildId.ToString(CultureInfo.InvariantCulture), userId.ToString(CultureInfo.InvariantCulture), ct);
 
+    /// <summary>Discord's longest member timeout: communication_disabled_until may be "up to 28 days in the future".</summary>
+    internal static readonly TimeSpan MaxTimeout = TimeSpan.FromDays(28);
+
     /// <summary>
-    /// Timeouts a guild member for a specified duration.
+    /// Timeouts a guild member for a specified duration, counted from now on the bot's clock.
     /// Example: await bot.TimeoutMemberAsync(guildId, userId, TimeSpan.FromHours(1));
     /// </summary>
+    /// <param name="duration">More than zero and at most 28 days, Discord's longest timeout (to end one, use <see cref="RemoveTimeoutMemberAsync(string, string, CancellationToken, string?)"/>); otherwise ArgumentOutOfRangeException</param>
     /// <param name="reason">Shown in the guild's audit log</param>
     public Task<DiscordMember?> TimeoutMemberAsync(string guildId, string userId, TimeSpan duration, CancellationToken ct = default, string? reason = null)
     {
-        var request = new ModifyGuildMemberRequest { communication_disabled_until = (DateTimeOffset.UtcNow + duration).ToString("o") };
+        if (duration <= TimeSpan.Zero || duration > MaxTimeout)
+            throw new ArgumentOutOfRangeException(nameof(duration), duration, "A timeout lasts more than 0 and at most 28 days. To end one, call RemoveTimeoutMemberAsync.");
+        var request = new ModifyGuildMemberRequest { communication_disabled_until = (_time.GetUtcNow() + duration).ToString("o", CultureInfo.InvariantCulture) };
         return _rest.PatchGuildMemberAsync<DiscordMember>(guildId, userId, request, ct, reason);
     }
 
     /// <summary>
-    /// Timeouts a guild member for a specified duration.
+    /// Timeouts a guild member for a specified duration, counted from now on the bot's clock: more than zero and at most 28 days.
     /// Example: await bot.TimeoutMemberAsync(guildId, userId, TimeSpan.FromHours(1));
     /// </summary>
     /// <param name="reason">Shown in the guild's audit log</param>
@@ -2363,6 +3070,7 @@ public sealed partial class DiscordBot : IDiscordBot
     /// </summary>
     public Task SendMessageWithButtonsAsync(string channelId, string content, CancellationToken ct = default, params Button[] buttons)
     {
+        RestRoute.CheckId(channelId);
         CreateMessageRequest payload = new()
         {
             content = content,
@@ -2380,21 +3088,39 @@ public sealed partial class DiscordBot : IDiscordBot
 
     /// <summary>
     /// Gets a member from a guild by user ID.
+    /// The member is read from and kept in the cache only when this process gets that server's member events: the bot
+    /// has the <see cref="DiscordIntents.GuildMembers"/> intent (Discord sends GUILD_MEMBER_ADD, UPDATE and REMOVE only
+    /// with it), the server is cached, and this process runs the server's shard. In every other case (the default
+    /// intents, a server another worker runs) nothing would refresh a cached member, so it is always read from Discord
+    /// and never kept: a role that was taken away, or a member who left, is not reported as still there.
+    /// If only the follow-up read of the server fails, the member is returned without its <see cref="DiscordMember.Guild"/>
+    /// and a warning is logged.
     /// Example: var member = await bot.GetMemberAsync(guildId, userId);
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true). If false, always fetches from Discord API.</param>
-    public async ValueTask<DiscordMember?> GetMemberAsync(string guildId, string userId, CancellationToken ct = default, bool useCache = true)
+    /// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true), where it is kept (see above). If false, always fetches from Discord API.</param>
+    public ValueTask<DiscordMember?> GetMemberAsync(string guildId, string userId, CancellationToken ct = default, bool useCache = true)
+        => GetMemberCoreAsync(guildId, userId, ct, useCache, notFoundExpected: false);
+
+    /// <summary>
+    /// GetMemberAsync's work. <paramref name="notFoundExpected"/> is for a caller that takes Discord's 404 (the user isn't
+    /// in the server) as its answer: the 404 is then logged at Debug, not Error. It still throws.
+    /// </summary>
+    private async ValueTask<DiscordMember?> GetMemberCoreAsync(string guildId, string userId, CancellationToken ct, bool useCache, bool notFoundExpected)
     {
-        // Try cache first if enabled
-        if (useCache && ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong guildIdUlong) && ulong.TryParse(userId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong userIdUlong))
+        RestRoute.CheckId(guildId);
+        RestRoute.CheckId(userId);
+        bool parsed = ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong gid)
+            & ulong.TryParse(userId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong uid);
+        // Only a server whose member events arrive here keeps its cached members current
+        bool tracked = parsed && ReceivesMemberEvents(gid);
+        EntityCache cache = _cache;
+        if (useCache && tracked && _cache.TryGetMember(gid, uid, out DiscordMember cachedMember))
         {
-            if (_cache.TryGetMember(guildIdUlong, userIdUlong, out DiscordMember cachedMember))
-            {
-                return cachedMember;
-            }
+            return cachedMember;
         }
 
-        var member = await _rest.GetAsync<DiscordMember>($"/guilds/{guildId}/members/{userId}", ct);
+        long changes = parsed ? cache.ChangeStamp(gid) : 0;
+        var member = await _rest.GetAsync<DiscordMember>($"/guilds/{guildId}/members/{userId}", ct, notFoundExpected).ConfigureAwait(false);
 
         if (member is not null)
         {
@@ -2404,32 +3130,73 @@ public sealed partial class DiscordBot : IDiscordBot
             {
                 guild = cachedGuild;
             }
-            else
+            else if (_cache?.Disabled != true)
             {
-                guild = await GetGuildAsync(guildId, ct);
+                // Only Guild on the member needs it: the member that was read isn't lost when this call fails
+                try
+                {
+                    guild = await GetGuildAsync(guildId, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.Log(LogLevel.Warning, $"Couldn't read server {guildId} to set it on its member: {LogText.Body(ex.Message)}");
+                }
             }
+            // Raw mode keeps no cache, so a second call for the guild would only fill Guild and cost a REST call each time:
+            // the member comes back without it, as every other entity does there
 
             if (guild is not null)
             {
                 member.Guild = guild;
             }
 
-            // Update cache with fetched member
-            if (_cache is not null && ulong.TryParse(guildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong gid) && ulong.TryParse(userId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong uid))
+            // Keep it only where its changes arrive (see the summary), and not when an event of the server (the member's
+            // removal, say) came while the call was on its way: the member read may be older than it
+            if (tracked)
             {
-                _cache.UpsertMember(gid, member);
+                cache.UpsertRestMember(gid, member, changes);
             }
         }
         return member;
+    }
+
+    /// <summary>
+    /// True when this process gets the member events of a server, so a member kept in the cache stays current: the bot has
+    /// the GuildMembers intent, the server is cached, and this process runs the server's shard.
+    /// </summary>
+    private bool ReceivesMemberEvents(ulong guildId)
+        => (_intents & DiscordIntents.GuildMembers) != 0 && _cache.TryGetGuild(guildId, out _) && RunsShardOf(guildId);
+
+    /// <summary>
+    /// True when this process runs the shard that gets a server's events, so what a REST call reads or writes of it can
+    /// be kept in the cache and stays current. A server whose shard another process runs gets no event here to refresh or
+    /// remove a cached copy, so a REST read or write of it neither reads from the cache nor stores into it. The answer is
+    /// always definite, from what kind of process this is: the single gateway runs the one shard; an all-shards bot runs
+    /// every shard, and a <c>WithSharding(id, total)</c> bot its own shard, from the start (their shards are created a moment
+    /// after the start begins, and an all-shards bot may not have read the count yet); a distributed coordinator runs no
+    /// shard, so no server; a distributed worker runs the shards it has created, so no server before its first shard.
+    /// The one shard test for the member cache and for the servers, channels and roles that REST calls keep.
+    /// </summary>
+    private bool RunsShardOf(ulong guildId)
+    {
+        if (_coordinator is not null) return false;
+        if (_gateway is not null) return true;
+        if (_allShards) return true;
+        int total = CurrentTotalShards;
+        if (total <= 0) return false;
+        int shard = ShardCalculator.CalculateShardId(guildId, total);
+        if (_shardManager is not null && _shardId is { } own) return shard == own;
+        return GatewayForShard(shard) is not null;
     }
 
 /// <summary>
 /// Gets a user by ID.
 /// Example: var user = await bot.GetUserAsync(userId);
 /// </summary>
-/// <param name="useCache">Whether to attempt to retrieve the user from cache first (default: true). If false, always fetches from Discord API.</param>
+/// <param name="useCache">Whether to attempt to retrieve the user from cache first (default: true). A cached user is refreshed only by what the bot sees (a message the user sends, a member event), so it can be out of date. If false, always fetches from Discord API.</param>
 public async ValueTask<DiscordUser?> GetUserAsync(string userId, CancellationToken ct = default, bool useCache = true)
 {
+    RestRoute.CheckId(userId);
     if (useCache && ulong.TryParse(userId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id) && _cache.TryGetUser(id, out DiscordUser cachedUser))
     {
         return cachedUser;
@@ -2446,14 +3213,14 @@ public async ValueTask<DiscordUser?> GetUserAsync(string userId, CancellationTok
 /// Gets a user by ID.
 /// Example: var user = await bot.GetUserAsync(userId);
 /// </summary>
-/// <param name="useCache">Whether to attempt to retrieve the user from cache first (default: true). If false, always fetches from Discord API.</param>
+/// <param name="useCache">Whether to attempt to retrieve the user from cache first (default: true). A cached user is refreshed only by what the bot sees (a message the user sends, a member event), so it can be out of date. If false, always fetches from Discord API.</param>
 public ValueTask<DiscordUser?> GetUserAsync(ulong userId, CancellationToken ct = default, bool useCache = true)
     => GetUserAsync(userId.ToString(CultureInfo.InvariantCulture), ct, useCache);
 /// <summary>
 /// Gets a guild member by ID.
 /// Example: var member = await bot.GetGuildMemberAsync(guildId, userId);
 /// </summary>
-/// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true). If false, always fetches from Discord API.</param>
+/// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true). The member is cached only where this process gets that server's member events (the GuildMembers intent, a cached server, its shard run here); otherwise it is always read from Discord. If false, always fetches from Discord API.</param>
 public ValueTask<DiscordMember?> GetGuildMemberAsync(string guildId, string userId, CancellationToken ct = default, bool useCache = true)
     => GetMemberAsync(guildId, userId, ct, useCache);
 
@@ -2461,14 +3228,14 @@ public ValueTask<DiscordMember?> GetGuildMemberAsync(string guildId, string user
 /// Gets a guild member by ID.
 /// Example: var member = await bot.GetGuildMemberAsync(guildId, userId);
 /// </summary>
-/// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true). If false, always fetches from Discord API.</param>
+/// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true). The member is cached only where this process gets that server's member events (the GuildMembers intent, a cached server, its shard run here); otherwise it is always read from Discord. If false, always fetches from Discord API.</param>
 public ValueTask<DiscordMember?> GetGuildMemberAsync(ulong guildId, ulong userId, CancellationToken ct = default, bool useCache = true)
     => GetGuildMemberAsync(guildId.ToString(CultureInfo.InvariantCulture), userId.ToString(CultureInfo.InvariantCulture), ct, useCache);
 
 
 /// <summary>
 /// Modifies a guild member.
-/// Example: await bot.ModifyGuildMemberAsync(guildId, userId, new ModifyGuildMemberRequest { CommunicationDisabledUntil = DateTimeOffset.UtcNow.AddHours(1) });
+/// Example: await bot.ModifyGuildMemberAsync(guildId, userId, new ModifyGuildMemberRequest { communication_disabled_until = DateTimeOffset.UtcNow.AddHours(1).ToString("o") });
 /// </summary>
 public Task ModifyGuildMemberAsync(string guildId, string userId, ModifyGuildMemberRequest request, CancellationToken ct = default)
     => _rest.ModifyGuildMemberAsync(guildId, userId, request, ct);
@@ -2509,14 +3276,28 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     /// <param name="useCache">Whether to attempt to retrieve the channel from cache first (default: true). If false, always fetches from Discord API.</param>
     public async ValueTask<DiscordChannel?> GetChannelAsync(string channelId, CancellationToken ct = default, bool useCache = true)
     {
+        RestRoute.CheckId(channelId);
         if (useCache && ulong.TryParse(channelId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong id) && _cache.TryGetChannel(id, out DiscordChannel cachedChannel))
             return cachedChannel;
+        // The channel's server is known before the call only when the cache holds the channel (a read with useCache: false,
+        // or a refresh): its stamp is taken then. For a channel the cache doesn't hold (its server is only learned from the
+        // answer), the cache-wide figure is taken instead: any change anywhere in the cache during the call, such as the
+        // CHANNEL_DELETE of this channel, keeps the answer out of the cache (the caller still gets the channel).
+        long anyChange = _cache.AnyChangeStamp;
+        long changes = 0;
+        ulong stampedGuild = 0;
+        if (ulong.TryParse(channelId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong asked) && _cache.TryGetChannel(asked, out DiscordChannel known) && (known.Guild?.Id ?? known.Guild_Id) is { } knownGuild)
+        {
+            stampedGuild = knownGuild;
+            changes = _cache.ChangeStamp(knownGuild);
+        }
         var channel = await _rest.GetAsync<DiscordChannel>($"/channels/{channelId}", ct).ConfigureAwait(false);
         if (channel is null) return null;
 
         if (channel.Guild_Id is { } guildId)
         {
-            _cache.UpsertChannel(guildId, channel);
+            if (guildId == stampedGuild) _cache.UpsertRestChannel(guildId, channel, changes);
+            else _cache.UpsertRestChannelUnlessChanged(guildId, channel, anyChange);
         }
         else
         {
@@ -2557,8 +3338,12 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             description = description,
             preferred_locale = preferredLocale
         };
+        long removals = _cache.RemovalStamp;
+        long changes = ChangeStampOf(guildId);
         DiscordGuild? guild = await _rest.PatchGuildAsync<DiscordGuild>(guildId, payload, ct).ConfigureAwait(false);
-        return guild is null ? null : _cache.UpsertGuild(guild);
+        if (guild is null) return null;
+        // Kept only for a server this process runs, and not one removed or changed by an event while the call ran (see GetGuildAsync)
+        return RunsShardOf(guild.Id) ? _cache.UpsertRestGuild(guild, removals, changes) : _cache.BindUnstored(guild);
     }
 
     /// <summary>
@@ -2572,22 +3357,25 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     /// Prunes inactive members from a guild.
     /// Example: await bot.PruneMembersAsync(guildId, days: 7);
     /// </summary>
-    /// <returns>Number of members pruned, or null on failure</returns>
+    /// <returns>
+    /// The number of members pruned, from the "pruned" key of Discord's reply. Null when Discord didn't count them.
+    /// A refused call throws (HttpRequestException) instead.
+    /// </returns>
     public async Task<int?> PruneMembersAsync(string guildId, int days = 7, string[]? includeRoles = null, CancellationToken ct = default)
     {
         if (days < 1 || days > 30) throw new ArgumentOutOfRangeException(nameof(days), "Days must be between 1 and 30");
         var payload = new PruneMembersRequest { days = days, include_roles = includeRoles };
-        return await _rest.PostGuildPruneAsync<int?>(guildId, payload, ct).ConfigureAwait(false);
+        return (await _rest.PostGuildPruneAsync<PruneResponse>(guildId, payload, ct).ConfigureAwait(false))?.pruned;
     }
 
     /// <summary>
     /// Gets the number of members that would be pruned.
     /// Example: int count = await bot.GetPruneCountAsync(guildId, days: 30);
     /// </summary>
-    public Task<int?> GetPruneCountAsync(string guildId, int days = 7, string[]? includeRoles = null, CancellationToken ct = default)
+    public async Task<int?> GetPruneCountAsync(string guildId, int days = 7, string[]? includeRoles = null, CancellationToken ct = default)
     {
         if (days < 1 || days > 30) throw new ArgumentOutOfRangeException(nameof(days), "Days must be between 1 and 30");
-        return _rest.GetGuildPruneCountAsync<int?>(guildId, days, includeRoles, ct);
+        return (await _rest.GetGuildPruneCountAsync<PruneResponse>(guildId, days, includeRoles, ct).ConfigureAwait(false))?.pruned;
     }
 
     /// <summary>
@@ -2610,9 +3398,10 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     /// Creates a webhook in a channel and returns it, including its token.
     /// Example: DiscordWebhook? hook = await bot.CreateWebhookAsync(channelId, "My Webhook");
     /// </summary>
-    public async Task<DiscordWebhook?> CreateWebhookAsync(string channelId, string name, string? avatarUrl = null, CancellationToken ct = default)
+    /// <param name="avatarImage">The webhook's avatar: the image as base64 (PNG, JPEG or GIF; the data URI Discord needs is built for you) or as a data URI such as "data:image/png;base64,..."; a URL is refused</param>
+    public async Task<DiscordWebhook?> CreateWebhookAsync(string channelId, string name, string? avatarImage = null, CancellationToken ct = default)
     {
-        var payload = new WebhookRequest { name = name, avatar = avatarUrl };
+        var payload = new WebhookRequest { name = name, avatar = ImageData.ToDataUri(avatarImage, nameof(avatarImage)) };
         return await _rest.PostChannelWebhookAsync<DiscordWebhook>(channelId, payload, ct).ConfigureAwait(false);
     }
 
@@ -2638,9 +3427,10 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     /// <summary>
     /// Modifies a webhook.
     /// </summary>
-    public Task ModifyWebhookAsync(string webhookId, string? name = null, string? avatarUrl = null, CancellationToken ct = default)
+    /// <param name="avatarImage">The webhook's new avatar: the image as base64 (PNG, JPEG or GIF; the data URI Discord needs is built for you) or as a data URI such as "data:image/png;base64,..."; a URL is refused</param>
+    public Task ModifyWebhookAsync(string webhookId, string? name = null, string? avatarImage = null, CancellationToken ct = default)
     {
-        var payload = new WebhookRequest { name = name, avatar = avatarUrl };
+        var payload = new WebhookRequest { name = name, avatar = ImageData.ToDataUri(avatarImage, nameof(avatarImage)) };
         return _rest.PatchWebhookAsync<EmptyPayload>(webhookId, payload, ct);
     }
 
@@ -2656,9 +3446,10 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     /// Creates a new emoji in a guild.
     /// Example: await bot.CreateEmojiAsync(guildId, "my_emoji", imageBase64);
     /// </summary>
+    /// <param name="imageBase64">The image as base64 (PNG, JPEG, GIF, WebP or AVIF; the data URI Discord needs is built for you) or as a data URI such as "data:image/png;base64,..."; a URL is refused</param>
     public async Task<DiscordEmoji?> CreateEmojiAsync(string guildId, string name, string imageBase64, string[]? roles = null, CancellationToken ct = default)
     {
-        var payload = new CreateEmojiRequest { name = name, image = imageBase64, roles = roles };
+        var payload = new CreateEmojiRequest { name = name, image = ImageData.ToDataUri(imageBase64, nameof(imageBase64), emoji: true), roles = roles };
         return await _rest.PostGuildEmojiAsync<DiscordEmoji>(guildId, payload, ct).ConfigureAwait(false);
     }
 
@@ -2689,13 +3480,28 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     }
 
     /// <summary>
-    /// Creates a sticker in a guild.
+    /// Creates a sticker in a guild. Discord takes the sticker as an upload, so the file is sent as one.
+    /// Example: await bot.CreateStickerAsync(guildId, "wave", "A waving hand", "wave", File.ReadAllBytes("wave.png"), "wave.png");
     /// </summary>
-    public async Task<DiscordSticker?> CreateStickerAsync(string guildId, string name, string description, string tags, string fileData, CancellationToken ct = default)
+    /// <param name="name">The sticker's name (2-30 characters)</param>
+    /// <param name="description">Its description (empty, or 2-100 characters)</param>
+    /// <param name="tags">Autocomplete and suggestion tags (up to 200 characters)</param>
+    /// <param name="file">The file's bytes: PNG, APNG, GIF or Lottie JSON, at most 512 KiB</param>
+    /// <param name="fileName">The file's name with its extension (.png, .apng, .gif or .json), which says its type</param>
+    public async Task<DiscordSticker?> CreateStickerAsync(string guildId, string name, string description, string tags, byte[] file, string fileName, CancellationToken ct = default)
     {
-        var payload = new CreateStickerRequest { name = name, description = description, tags = tags, file = fileData };
-        return await _rest.PostGuildStickerAsync<DiscordSticker>(guildId, payload, ct).ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(description);
+        ArgumentNullException.ThrowIfNull(tags);
+        ArgumentNullException.ThrowIfNull(file);
+        ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
+        if (file.Length == 0) throw new ArgumentException("The sticker file is empty.", nameof(file));
+        if (file.Length > MaxStickerFileBytes) throw new ArgumentException($"A sticker file is at most 512 KiB; this one is {file.Length} bytes.", nameof(file));
+        return await _rest.PostGuildStickerAsync<DiscordSticker>(guildId, name, description, tags, file, fileName, ct).ConfigureAwait(false);
     }
+
+    /// <summary>The largest sticker file Discord takes, 512 KiB.</summary>
+    internal const int MaxStickerFileBytes = 512 * 1024;
 
     /// <summary>
     /// Modifies a guild sticker.
@@ -2724,15 +3530,19 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     }
 
     /// <summary>
-    /// Creates an auto moderation rule.
+    /// Creates an auto moderation rule from the JSON body Discord's "Create Auto Moderation Rule" takes. The body is a
+    /// JsonElement because the library writes JSON without reflection, so it can't write an anonymous type or a
+    /// dictionary (it throws NotSupportedException).
+    /// Example: using JsonDocument body = JsonDocument.Parse("""{"name":"No spam","event_type":1,"trigger_type":3,"actions":[{"type":1}],"enabled":true}"""); await bot.CreateAutoModerationRuleAsync(guildId, body.RootElement);
     /// </summary>
-    public async Task<DiscordAutoModerationRule?> CreateAutoModerationRuleAsync(string guildId, object rulePayload, CancellationToken ct = default)
+    public async Task<DiscordAutoModerationRule?> CreateAutoModerationRuleAsync(string guildId, JsonElement rulePayload, CancellationToken ct = default)
         => await _rest.PostGuildAutoModerationRuleAsync<DiscordAutoModerationRule>(guildId, rulePayload, ct).ConfigureAwait(false);
 
     /// <summary>
-    /// Modifies an auto moderation rule.
+    /// Modifies an auto moderation rule with the JSON body Discord's "Modify Auto Moderation Rule" takes (only the
+    /// fields to change). See <see cref="CreateAutoModerationRuleAsync(string, JsonElement, CancellationToken)"/> for why it is a JsonElement.
     /// </summary>
-    public async Task<DiscordAutoModerationRule?> ModifyAutoModerationRuleAsync(string guildId, string ruleId, object rulePayload, CancellationToken ct = default)
+    public async Task<DiscordAutoModerationRule?> ModifyAutoModerationRuleAsync(string guildId, string ruleId, JsonElement rulePayload, CancellationToken ct = default)
         => await _rest.PatchGuildAutoModerationRuleAsync<DiscordAutoModerationRule>(guildId, ruleId, rulePayload, ct).ConfigureAwait(false);
 
     /// <summary>
@@ -2770,15 +3580,19 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     // ---- Scheduled event management ----
 
     /// <summary>
-    /// Creates a guild scheduled event.
+    /// Creates a guild scheduled event from the JSON body Discord's "Create Guild Scheduled Event" takes. The body is a
+    /// JsonElement because the library writes JSON without reflection, so it can't write an anonymous type or a
+    /// dictionary (it throws NotSupportedException).
+    /// Example: using JsonDocument body = JsonDocument.Parse("""{"name":"Game night","privacy_level":2,"entity_type":3,"scheduled_start_time":"2027-01-01T18:00:00Z","scheduled_end_time":"2027-01-01T20:00:00Z","entity_metadata":{"location":"The lobby"}}"""); await bot.CreateScheduledEventAsync(guildId, body.RootElement);
     /// </summary>
-    public async Task<DiscordScheduledEvent?> CreateScheduledEventAsync(string guildId, object eventPayload, CancellationToken ct = default)
+    public async Task<DiscordScheduledEvent?> CreateScheduledEventAsync(string guildId, JsonElement eventPayload, CancellationToken ct = default)
         => await _rest.PostGuildScheduledEventAsync<DiscordScheduledEvent>(guildId, eventPayload, ct).ConfigureAwait(false);
 
     /// <summary>
-    /// Modifies a guild scheduled event.
+    /// Modifies a guild scheduled event with the JSON body Discord's "Modify Guild Scheduled Event" takes (only the
+    /// fields to change). See <see cref="CreateScheduledEventAsync(string, JsonElement, CancellationToken)"/> for why it is a JsonElement.
     /// </summary>
-    public async Task<DiscordScheduledEvent?> ModifyScheduledEventAsync(string guildId, string eventId, object eventPayload, CancellationToken ct = default)
+    public async Task<DiscordScheduledEvent?> ModifyScheduledEventAsync(string guildId, string eventId, JsonElement eventPayload, CancellationToken ct = default)
         => await _rest.PatchGuildScheduledEventAsync<DiscordScheduledEvent>(guildId, eventId, eventPayload, ct).ConfigureAwait(false);
 
     /// <summary>
@@ -2823,9 +3637,10 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     /// Modifies the bot's own username and/or avatar.
     /// Example: await bot.ModifyCurrentUserAsync(username: "NewBotName");
     /// </summary>
+    /// <param name="avatarBase64">The new avatar as base64 (PNG, JPEG or GIF; the data URI Discord needs is built for you) or as a data URI such as "data:image/png;base64,..."; a URL is refused</param>
     public Task<DiscordUser?> ModifyCurrentUserAsync(string? username = null, string? avatarBase64 = null, CancellationToken ct = default)
     {
-        var payload = new ModifyCurrentUserRequest { username = username, avatar = avatarBase64 };
+        var payload = new ModifyCurrentUserRequest { username = username, avatar = ImageData.ToDataUri(avatarBase64, nameof(avatarBase64)) };
         return _rest.PatchCurrentUserAsync<DiscordUser>(payload, ct);
     }
 
@@ -2833,44 +3648,15 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     /// Sets the bot's online status (online, idle, dnd, invisible).
     /// Example: await bot.SetStatusAsync(PresenceStatus.DoNotDisturb);
     /// </summary>
-    public async Task SetStatusAsync(PresenceStatus status)
-    {
-        string statusStr = GetStatusString(status);
-        if (_gateway != null) await _gateway.UpdatePresenceAsync(statusStr, null).ConfigureAwait(false);
-        if (_shardManager != null)
-            foreach (int sid in _shardManager.GetShardIds())
-            {
-                Shard? s = _shardManager.GetShard(sid);
-                if (s != null) await s.Gateway.UpdatePresenceAsync(statusStr, null).ConfigureAwait(false);
-            }
-        if (_workerShards != null)
-            foreach (int wid in _workerShards.GetShardIds())
-            {
-                Shard? s = _workerShards.GetShard(wid);
-                if (s != null) await s.Gateway.UpdatePresenceAsync(statusStr, null).ConfigureAwait(false);
-            }
-    }
+    public Task SetStatusAsync(PresenceStatus status)
+        => BroadcastPresenceAsync(GetStatusString(status), null);
 
     /// <summary>
     /// Sets the bot's online status using a raw string.
     /// Example: await bot.SetStatusAsync("dnd");
     /// </summary>
-    public async Task SetStatusAsync(string status)
-    {
-        if (_gateway != null) await _gateway.UpdatePresenceAsync(status, null).ConfigureAwait(false);
-        if (_shardManager != null)
-            foreach (int sid in _shardManager.GetShardIds())
-            {
-                Shard? s = _shardManager.GetShard(sid);
-                if (s != null) await s.Gateway.UpdatePresenceAsync(status, null).ConfigureAwait(false);
-            }
-        if (_workerShards != null)
-            foreach (int wid in _workerShards.GetShardIds())
-            {
-                Shard? s = _workerShards.GetShard(wid);
-                if (s != null) await s.Gateway.UpdatePresenceAsync(status, null).ConfigureAwait(false);
-            }
-    }
+    public Task SetStatusAsync(string status)
+        => BroadcastPresenceAsync(status, null);
 
     /// <summary>
     /// Sets the bot's presence to "Playing {name}".
@@ -2923,7 +3709,10 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     }
 
     /// <summary>
-    /// Full presence control. Sets status and activities across all gateway connections.
+    /// Full presence control. Sets status and activities across all gateway connections, together. Each connection keeps
+    /// it for its later fresh logins, and the bot keeps it for shards that start later (a reshard, a shard handed over
+    /// by the coordinator, shards started after this call), which get it when they connect. Like the rest of the
+    /// presence methods, it waits until each connection's session is ready.
     /// Example: await bot.SetPresenceAsync("dnd", [BotActivity.Game("hidden")]);
     /// </summary>
     /// <param name="status">Status string: "online", "dnd", "idle", or "invisible"</param>
@@ -2942,22 +3731,28 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     public Task SetPresenceAsync(PresenceStatus status, BotActivity[]? activities = null, long? since = null, bool afk = false)
         => SetPresenceAsync(GetStatusString(status), activities, since, afk);
 
+    private sealed record PresenceSetting(string Status, BotActivity[]? Activities, long? Since, bool Afk);
+
+    // The last presence set, given to shards that start later (a reshard, a shard a coordinator hands over, a start after the call)
+    private volatile PresenceSetting? _presence;
+
     private async Task BroadcastPresenceAsync(string status, BotActivity[]? activities, long? since = null, bool afk = false)
     {
-        if (_gateway != null)
-            await _gateway.UpdatePresenceAsync(status, activities, since, afk).ConfigureAwait(false);
+        _presence = new PresenceSetting(status, activities, since, afk);
+        List<Task> sends = [];
+        if (_gateway != null) sends.Add(_gateway.UpdatePresenceAsync(status, activities, since, afk));
         if (_shardManager != null)
             foreach (int sid in _shardManager.GetShardIds())
             {
-                Shard? s = _shardManager.GetShard(sid);
-                if (s != null) await s.Gateway.UpdatePresenceAsync(status, activities, since, afk).ConfigureAwait(false);
+                if (_shardManager.GetShard(sid) is { } s) sends.Add(s.Gateway.UpdatePresenceAsync(status, activities, since, afk));
             }
         if (_workerShards != null)
             foreach (int wid in _workerShards.GetShardIds())
             {
-                Shard? s = _workerShards.GetShard(wid);
-                if (s != null) await s.Gateway.UpdatePresenceAsync(status, activities, since, afk).ConfigureAwait(false);
+                if (_workerShards.GetShard(wid) is { } s) sends.Add(s.Gateway.UpdatePresenceAsync(status, activities, since, afk));
             }
+        // Together, so one connection that isn't ready yet doesn't hold up the others
+        await Task.WhenAll(sends).ConfigureAwait(false);
     }
 
     private static string GetStatusString(PresenceStatus status) => status switch
@@ -2976,7 +3771,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     public Task SetNicknameAsync(string guildId, string nickname, CancellationToken ct = default)
     {
         var payload = new ModifyNicknameRequest { nick = nickname };
-        return _rest.PatchAsync($"/guilds/{guildId}/members/@me", payload, ct);
+        return _rest.PatchAsync($"/guilds/{RestRoute.CheckId(guildId)}/members/@me", payload, ct);
     }
 
     /// <summary>
@@ -2999,12 +3794,25 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     }
 
     /// <summary>
-    /// Checks if a member has a specific role.
+    /// Checks if a member has a specific role. A user who isn't a member of the server (Discord answers 404) doesn't have it:
+    /// the answer is false. Other failures throw HttpRequestException. It reads the member as <see cref="GetMemberAsync(string, string, CancellationToken, bool)"/>
+    /// does: from the cache only when this process gets that server's member events (the GuildMembers intent, a cached
+    /// server, its shard run here), otherwise from Discord on every call, so a role taken away or a member who left shows at once.
     /// Example: bool hasRole = await bot.MemberHasRoleAsync(guildId, userId, roleId);
     /// </summary>
     public async Task<bool> MemberHasRoleAsync(string guildId, string userId, string roleId, CancellationToken ct = default)
     {
-        DiscordMember? member = await GetMemberAsync(guildId, userId, ct).ConfigureAwait(false);
+        RestRoute.CheckId(roleId);
+        DiscordMember? member;
+        try
+        {
+            member = await GetMemberCoreAsync(guildId, userId, ct, useCache: true, notFoundExpected: true).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            // Discord's answer for a user who isn't in the server (or a server the bot isn't in): no, they don't have it
+            return false;
+        }
         return member?.HasRole(ulong.Parse(roleId, CultureInfo.InvariantCulture)) ?? false;
     }
 
@@ -3025,7 +3833,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     public async Task<DiscordMessage?> SendDMAsync(string userId, string content, EmbedBuilder? embed = null, CancellationToken ct = default)
     {
         // Create DM channel first
-        CreateDMChannelRequest dmPayload = new() { recipient_id = userId };
+        CreateDMChannelRequest dmPayload = new() { recipient_id = RestRoute.CheckId(userId) };
 
         // Create the DM channel - Discord will return the existing one if it exists
         DiscordChannel? dmChannel = await _rest.PostAsync<DiscordChannel>("/users/@me/channels", dmPayload, ct).ConfigureAwait(false);
@@ -3065,25 +3873,31 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     // Event handler methods for gateway events
     private void OnConnected(object? sender, EventArgs e) => DiscordEvents.RaiseConnected(this);
     private void OnSessionResumed(object? sender, EventArgs e) => DiscordEvents.RaiseSessionResumed(this);
-    private void OnDisconnected(object? sender, Exception? ex)
+    internal void OnDisconnected(object? sender, Exception? ex)
     {
         DiscordEvents.RaiseDisconnected(this, ex);
-        if (ex is WebSocketException wsEx &&
-            (wsEx.Message.Contains("4003") || wsEx.Message.Contains("4004")))
+        // Only Discord's 4004 (authentication failed) means a bad token, read from the close code rather than the text.
+        // 4003 (not authenticated: something was sent before logging in) is a different fault, and is retried. A 4004
+        // that is retried (one the encrypted connection didn't trust) isn't reported either: the connection goes on.
+        if (ex is WebSocketException { NativeErrorCode: 4004 } wsEx && sender is GatewayClient { WillReconnect: false })
         {
-            _logger.Log(LogLevel.Error, $"Authentication rejected ({wsEx.Message}). Verify your bot token in the Discord Developer Portal.");
+            // The close reason is text from the gateway's peer (a custom or intercepted address can send anything, with line
+            // breaks): the gateway scrubs it where the error is built, and this scrubs it again for any other source of
+            // the exception. A second pass over scrubbed text changes nothing, so it isn't marked twice.
+            _logger.Log(LogLevel.Error, $"Authentication rejected ({LogText.Body(wsEx.Message)}). Verify your bot token in the Discord Developer Portal.");
         }
     }
-    private void OnError(object? sender, Exception ex) => DiscordEvents.RaiseError(this, ex);
+    private void OnError(object? sender, Exception ex) => ReportError(ex);
 
     /// <summary>
     /// Lets [ShardContext] parameters look up the receiving shard, filtered to what the owner shares for the server. An unsharded gateway has no shard ID and is shard 0.
+    /// Also gives the interaction this bot's server and user lists, and this bot, whose own handler class instances run it.
     /// </summary>
     internal InteractionCreateEvent WithShardLookup(InteractionCreateEvent e)
     {
         int shardId = e.ShardId ?? 0;
         ulong guildId = e.GuildId is not null && ulong.TryParse(e.GuildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong g) ? g : 0;
-        return e with { ShardLookup = () => GetShard(shardId)?.SharedWith(GetShardSharing(guildId)), ServerLists = _serverLists, UserLists = _userLists };
+        return e with { ShardLookup = () => GetShard(shardId)?.SharedWith(GetShardSharing(guildId)), ServerLists = _serverLists, UserLists = _userLists, Bot = this };
     }
 
     // ----- Shard data sharing and owner-only shard events -----
@@ -3125,6 +3939,9 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     /// Raised for every gateway dispatch, as Discord sent it, in raw mode and in normal mode. Handlers run one at a
     /// time, in order, off the connection's receive loop: a slow handler delays the next events but not the
     /// connection, and a handler that throws is logged and reported through DiscordEvents.Error without stopping the others.
+    /// Up to 100,000 events wait (RawEventQueueCapacity); past that, new events are dropped rather than holding up the
+    /// connection, a warning is logged once, and <see cref="RawEventsDropped"/> counts them. Queued events that
+    /// haven't run when the bot stops are dropped.
     /// On the bot object only, because it carries the shard ID.
     /// Example: bot.RawEventReceived += (_, e) => Console.WriteLine($"{e.ShardId}: {e.Name}");
     /// </summary>
@@ -3147,6 +3964,8 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     }
 
     // ----- Owner-only attribute handlers ([OnRawEvent], [OnShardConnected] and the rest) -----
+    // The boundary is a guard for ordinary code, not a sandbox: a handler class that gets hold of the bot can call
+    // TrustAssembly or subscribe to its events itself, and any code in the process can use reflection.
 
     /// <summary>
     /// Connects the owner-only handlers from the app's own assembly and the trusted ones to this bot's events, now and
@@ -3175,23 +3994,94 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             return;
         }
 
-        switch (handler.Kind)
+        lock (_ownerGate)
         {
-            case OwnerEventKind.RawEvent:
-                lock (_ownerGate) _ownerRaw = [.. _ownerRaw, handler];
-                break;
-            case OwnerEventKind.ShardConnected: ShardConnected += (_, e) => FireOwner(handler, e); break;
-            case OwnerEventKind.ShardDisconnected: ShardDisconnected += (_, e) => FireOwner(handler, e); break;
-            case OwnerEventKind.ShardResumed: ShardResumed += (_, e) => FireOwner(handler, e); break;
-            case OwnerEventKind.SessionStartsLow: SessionStartsLow += (_, e) => FireOwner(handler, e); break;
-            case OwnerEventKind.StatisticsWarning: StatisticsWarning += (_, e) => FireOwner(handler, e); break;
-            case OwnerEventKind.ServerStageChanged: Traffic.StageChanged += (_, e) => FireOwner(handler, e); break;
-            case OwnerEventKind.MessageQueueStopped: MessageQueueStopped += (_, e) => FireOwner(handler, e); break;
+            // Wiring reads the registry after subscribing to it, so a handler registered in between arrives twice; it is attached once
+            if (_ownerAttached.ContainsKey(handler)) return;
+            Action detach;
+            switch (handler.Kind)
+            {
+                case OwnerEventKind.RawEvent:
+                    _ownerRaw = [.. _ownerRaw, handler];
+                    detach = () => _ownerRaw = Array.FindAll(_ownerRaw, h => !ReferenceEquals(h, handler));
+                    break;
+                case OwnerEventKind.ShardConnected:
+                {
+                    EventHandler<ShardConnectionEvent> run = (_, e) => FireOwner(handler, e);
+                    ShardConnected += run;
+                    detach = () => ShardConnected -= run;
+                    break;
+                }
+                case OwnerEventKind.ShardDisconnected:
+                {
+                    EventHandler<ShardConnectionEvent> run = (_, e) => FireOwner(handler, e);
+                    ShardDisconnected += run;
+                    detach = () => ShardDisconnected -= run;
+                    break;
+                }
+                case OwnerEventKind.ShardResumed:
+                {
+                    EventHandler<ShardConnectionEvent> run = (_, e) => FireOwner(handler, e);
+                    ShardResumed += run;
+                    detach = () => ShardResumed -= run;
+                    break;
+                }
+                case OwnerEventKind.SessionStartsLow:
+                {
+                    EventHandler<SessionStartsLowEvent> run = (_, e) => FireOwner(handler, e);
+                    SessionStartsLow += run;
+                    detach = () => SessionStartsLow -= run;
+                    break;
+                }
+                case OwnerEventKind.StatisticsWarning:
+                {
+                    EventHandler<StatisticsWarning> run = (_, e) => FireOwner(handler, e);
+                    StatisticsWarning += run;
+                    detach = () => StatisticsWarning -= run;
+                    break;
+                }
+                case OwnerEventKind.ServerStageChanged:
+                {
+                    EventHandler<ServerStageChangedEvent> run = (_, e) => FireOwner(handler, e);
+                    Traffic.StageChanged += run;
+                    detach = () => Traffic.StageChanged -= run;
+                    break;
+                }
+                case OwnerEventKind.MessageQueueStopped:
+                {
+                    EventHandler<MessageQueueStoppedEvent> run = (_, e) => FireOwner(handler, e);
+                    MessageQueueStopped += run;
+                    detach = () => MessageQueueStopped -= run;
+                    break;
+                }
+                default:
+                    return;
+            }
+            _ownerAttached[handler] = detach;
+        }
+    }
+
+    /// <summary>
+    /// Takes an assembly's owner-only handlers off this bot's events and stops trusting it, so the bot holds nothing
+    /// from it and it can be unloaded. Returns how many handlers were taken off.
+    /// </summary>
+    private int DetachOwnerHandlers(System.Reflection.Assembly assembly)
+    {
+        lock (_ownerGate)
+        {
+            OwnerEventHandler[] theirs = [.. _ownerAttached.Keys.Where(h => h.Assembly == assembly)];
+            foreach (OwnerEventHandler handler in theirs)
+            {
+                _ownerAttached[handler]();
+                _ownerAttached.Remove(handler);
+            }
+            _ownerAssemblies = Array.FindAll(_ownerAssemblies, a => a != assembly);
+            return theirs.Length;
         }
     }
 
     /// <summary>Starts the handler off the raising thread; a failure is reported through DiscordEvents.Error.</summary>
-    private void FireOwner(OwnerEventHandler handler, object e) => GeneratedEvents.Run(() => handler.Invoke(this, e));
+    private void FireOwner(OwnerEventHandler handler, object e) => GeneratedEvents.Run(this, () => handler.Invoke(this, e));
 
     internal bool WantsOwnerRaw(string name)
     {
@@ -3215,7 +4105,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             catch (Exception ex)
             {
                 _logger.Log(LogLevel.Error, $"An [OnRawEvent] handler failed: {ex.Message}", ex);
-                DiscordEvents.RaiseError(this, ex);
+                ReportError(ex);
             }
         }
     }
@@ -3230,16 +4120,23 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             catch (Exception ex)
             {
                 _logger.Log(LogLevel.Error, $"A {typeof(T).Name} handler failed: {ex.Message}", ex);
-                DiscordEvents.RaiseError(this, ex);
+                ReportError(ex);
             }
         }
     }
 
-    private void OnInteractionCreate(object? sender, InteractionCreateEvent e)
+    internal void OnInteractionCreate(object? sender, InteractionCreateEvent e)
     {
-        // In a hosted server, the client's own commands and buttons go to the client, not to this bot's handlers
+        // Replies to it go to /webhooks/{application ID}/{token}: with the ID, traffic control tells them from other webhooks
+        if (Traffic.ApplicationId == 0 && ulong.TryParse(e.ApplicationId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong application))
+            Traffic.ApplicationId = application;
+
+        // In a hosted server, the client's own commands and buttons go to the client, not to this bot's handlers. The
+        // command's name and type are passed as the host passes them, so before the server's list is read both decide alike;
+        // with the interaction's ID the host's own decision for it is used (a click goes by the message it is on).
         if (Hosting is { } hosting && e.GuildId is not null && ulong.TryParse(e.GuildId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong hostedGuild)
-            && hosting.IsClientInteraction(hostedGuild, (int)e.Type, e.Data?.CommandId ?? 0, e.Component?.CustomId ?? e.Modal?.CustomId))
+            && hosting.IsClientInteraction(hostedGuild, e.Id, (int)e.Type, e.Data?.CommandId ?? 0, e.Component?.CustomId ?? e.Modal?.CustomId,
+                e.Data?.Name, e.Data?.CommandType ?? 1))
             return;
 
         InteractionCreateEvent enriched = WithShardLookup(e);
@@ -3252,26 +4149,58 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
                 enriched = enriched with { Guild = guild };
                 AttachGuildToInteraction(enriched, guild);
             }
+            else if (!_rawMode)
+            {
+                // The server isn't cached: the member and the entities it names get one stand-in server (only its ID set),
+                // bound to this bot, in place of the gateway's unbound placeholders
+                AttachGuildToInteraction(enriched, ContextOperations.Bind(new DiscordGuild { Id = guildId, Name = string.Empty }));
+            }
         }
+
+        // Raw mode has no server entity: a resolved role's Guild is null there, as DiscordRole.Guild says
+        if (_rawMode) ClearResolvedRoleGuilds(enriched);
+
+        // The interaction's member and the entities it names act through this bot
+        ContextOperations.Bind(enriched.Member);
+        BindResolved(enriched.Data?.Resolved);
+        BindResolved(enriched.Component?.Resolved);
+        BindResolved(enriched.Modal?.Resolved);
 
         DiscordEvents.RaiseInteractionCreated(this, enriched);
 
         switch (enriched)
         {
             case { Type: InteractionType.ApplicationCommand, Data: not null }:
-                TrackBackgroundTask(() => ForServer(enriched.GuildId, () => _slashCommands.HandleAsync(enriched, _rest, _cts.Token)), "slash command handler");
+                TrackBackgroundTask(() => RunForServer(enriched.GuildId, () => _slashCommands.HandleAsync(enriched, _rest, StopToken)), "slash command handler");
                 break;
             case { Type: InteractionType.ApplicationCommandAutocomplete, Data: not null }:
-                TrackBackgroundTask(() => ForServer(enriched.GuildId, () => _autocomplete.HandleAsync(enriched, _rest, _cts.Token)), "autocomplete handler");
+                TrackBackgroundTask(() => RunForServer(enriched.GuildId, () => _autocomplete.HandleAsync(enriched, _rest, StopToken)), "autocomplete handler");
                 break;
             case { Type: InteractionType.MessageComponent, Component: not null } or { Type: InteractionType.ModalSubmit, Modal: not null }:
-                TrackBackgroundTask(() => ForServer(enriched.GuildId, () => _components.HandleAsync(enriched, _rest, _cts.Token)), "component/modal handler");
+                TrackBackgroundTask(() => RunForServer(enriched.GuildId, () => _components.HandleAsync(enriched, _rest, StopToken)), "component/modal handler");
                 break;
         }
     }
 
+    private void BindResolved(ResolvedData? resolved)
+    {
+        if (resolved is null) return;
+        ContextOperations.Bind(resolved.Users?.Values);
+        ContextOperations.Bind(resolved.Members?.Values);
+        ContextOperations.Bind(resolved.Channels?.Values);
+        ContextOperations.Bind(resolved.Messages?.Values);
+    }
+
+    /// <summary>Sets the Guild of the roles an interaction names to null (raw mode), in place of the gateway's placeholder server.</summary>
+    private static void ClearResolvedRoleGuilds(InteractionCreateEvent e)
+    {
+        if ((e.Data?.Resolved ?? e.Component?.Resolved ?? e.Modal?.Resolved)?.Roles is not { } roles) return;
+        foreach (DiscordRole role in roles.Values) role.Guild = null!;
+    }
+
     /// <summary>
-    /// Replaces the placeholder guild on the interaction's member and resolved entities with the cached one.
+    /// Replaces the placeholder guild on the interaction's member and resolved entities with the cached one, or with a
+    /// stand-in bound to the bot when the server isn't cached.
     /// </summary>
     private static void AttachGuildToInteraction(InteractionCreateEvent e, DiscordGuild guild)
     {
@@ -3280,7 +4209,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             member.Guild = guild;
         }
 
-        if ((e.Data?.Resolved ?? e.Component?.Resolved) is not { } resolved) return;
+        if ((e.Data?.Resolved ?? e.Component?.Resolved ?? e.Modal?.Resolved) is not { } resolved) return;
 
         if (resolved.Members is not null)
         {
@@ -3365,6 +4294,10 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
                 channel = CreateUncachedChannel(channelId, guildId, guild);
             }
 
+            // Their helpers act through this bot, cached or not
+            ContextOperations.Bind(author);
+            ContextOperations.Bind(channel);
+
             // Create enriched event
             MessageCreateEvent evt = new()
             {
@@ -3387,34 +4320,33 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         }
         catch (Exception ex)
         {
-            _logger.Log(LogLevel.Warning, $"Failed to process MESSAGE_CREATE event: {ex.Message}");
+            _logger.Log(LogLevel.Warning, $"Failed to process MESSAGE_CREATE event: {LogText.Body(ex.Message)}");
         }
     }
 
     /// <summary>
-    /// Builds a stand-in for a channel the cache doesn't know, so its messages still reach handlers.
-    /// DM channels are cached from here. A guild channel's real type is unknown, so it isn't cached.
+    /// Builds a stand-in for a channel the cache doesn't know, so its messages still reach handlers. It isn't cached:
+    /// a DM stand-in has no recipients and a guild one doesn't know its real type, and a cached one would be returned by
+    /// GetChannelAsync in place of the real channel. GetChannelAsync caches the real one when it reads it.
     /// </summary>
     private DiscordChannel CreateUncachedChannel(ulong channelId, ulong? guildId, DiscordGuild? guild)
     {
         if (guildId is null)
         {
-            DiscordChannel dm = new() { Id = channelId, Type = (int)ChannelType.DM };
-            _cache.UpsertDmChannel(dm);
-            return dm;
+            return new DiscordChannel { Id = channelId, Type = (int)ChannelType.DM };
         }
 
         return new DiscordChannel { Id = channelId, Type = (int)ChannelType.GuildText, Guild_Id = guildId, Guild = guild };
     }
 
-    private void OnGuildCreate(object? sender, GuildCreateEvent evt)
+    internal void OnGuildCreate(object? sender, GuildCreateEvent evt)
     {
         DiscordGuild guild = _cache.UpsertGuild(evt.Guild);
 
         // Cache channels from GUILD_CREATE
         if (evt.Channels is not null && evt.Channels.Length > 0)
         {
-            _cache.SetChannels(evt.Guild.Id, evt.Channels);
+            _cache.SetChannels(evt.Guild.Id, evt.Channels, keepThreads: false);
         }
 
         // Cache members from GUILD_CREATE (partial list)
@@ -3438,17 +4370,18 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         if (_autoLoadFullGuildData)
         {
             GatewayClient? sendingGateway = sender as GatewayClient ?? _gateway;
-            _ = Task.Run(async () =>
+            // Tracked, so stopping waits for it (it ends when the bot's token is cancelled) rather than leaving it running
+            TrackBackgroundTask(async () =>
             {
                 try
                 {
-                    await LoadCompleteGuildDataAsync(evt.Guild.Id, evt.Channels, evt.Members, sendingGateway);
+                    await LoadCompleteGuildDataAsync(evt.Guild.Id, evt.Channels, evt.Members, sendingGateway).ConfigureAwait(false);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    _logger.Log(LogLevel.Warning, $"Failed to load complete guild data for {evt.Guild.Id}: {ex.Message}");
+                    _logger.Log(LogLevel.Warning, $"Failed to load complete guild data for {evt.Guild.Id}: {LogText.Body(ex.Message)}");
                 }
-            });
+            }, "guild data load");
         }
     }
 
@@ -3610,6 +4543,10 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         DiscordEvents.RaisePollVoteRemoved(this, e);
     }
 
+    /// <summary>The cached guild, or a stand-in with only its ID, bound to this bot either way.</summary>
+    private DiscordGuild GuildOrStandIn(ulong guildId)
+        => _cache.TryGetGuild(guildId, out DiscordGuild g) ? g : ContextOperations.Bind(new DiscordGuild { Id = guildId, Name = string.Empty });
+
     private void OnChannelCreate(object? sender, DiscordChannel ch)
     {
         ulong? gid = ch.Guild_Id;
@@ -3619,7 +4556,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             return; // do not cache DM channels
         }
         _cache.UpsertChannel(gid.Value, ch);
-        DiscordGuild guild = _cache.TryGetGuild(gid.Value, out DiscordGuild g) ? g : new DiscordGuild { Id = gid.Value, Name = string.Empty };
+        DiscordGuild guild = GuildOrStandIn(gid.Value);
         DiscordEvents.RaiseChannelCreated(this, new ChannelEvent { Channel = ch, Guild = guild });
     }
 
@@ -3632,7 +4569,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             return;
         }
         _cache.UpsertChannel(gid.Value, ch);
-        DiscordGuild guild = _cache.TryGetGuild(gid.Value, out DiscordGuild g) ? g : new DiscordGuild { Id = gid.Value, Name = string.Empty };
+        DiscordGuild guild = GuildOrStandIn(gid.Value);
         DiscordEvents.RaiseChannelUpdated(this, new ChannelEvent { Channel = ch, Guild = guild });
     }
 
@@ -3645,28 +4582,29 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             return;
         }
         _cache.RemoveChannel(gid.Value, ch.Id);
-        DiscordGuild guild = _cache.TryGetGuild(gid.Value, out DiscordGuild g) ? g : new DiscordGuild { Id = gid.Value, Name = string.Empty };
+        ContextOperations.Bind(ch);
+        DiscordGuild guild = GuildOrStandIn(gid.Value);
         DiscordEvents.RaiseChannelDeleted(this, new ChannelEvent { Channel = ch, Guild = guild });
     }
 
     private void OnGuildRoleCreate(object? sender, GatewayRoleEvent e)
     {
         _cache.UpsertRole(e.GuildId, e.Role);
-        DiscordGuild guild = _cache.TryGetGuild(e.GuildId, out DiscordGuild g) ? g : new DiscordGuild { Id = e.GuildId, Name = string.Empty };
+        DiscordGuild guild = GuildOrStandIn(e.GuildId);
         DiscordEvents.RaiseRoleCreated(this, new RoleEvent { Role = e.Role, Guild = guild });
     }
 
     private void OnGuildRoleUpdate(object? sender, GatewayRoleEvent e)
     {
         _cache.UpsertRole(e.GuildId, e.Role);
-        DiscordGuild guild = _cache.TryGetGuild(e.GuildId, out DiscordGuild g) ? g : new DiscordGuild { Id = e.GuildId, Name = string.Empty };
+        DiscordGuild guild = GuildOrStandIn(e.GuildId);
         DiscordEvents.RaiseRoleUpdated(this, new RoleEvent { Role = e.Role, Guild = guild });
     }
 
     private void OnGuildRoleDelete(object? sender, GatewayRoleEvent e)
     {
         _cache.RemoveRole(e.GuildId, e.Role.Id);
-        DiscordGuild guild = _cache.TryGetGuild(e.GuildId, out DiscordGuild g) ? g : new DiscordGuild { Id = e.GuildId, Name = string.Empty };
+        DiscordGuild guild = GuildOrStandIn(e.GuildId);
         DiscordEvents.RaiseRoleDeleted(this, new RoleEvent { Role = e.Role, Guild = guild });
     }
 
@@ -3675,7 +4613,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         ulong? gid = thread.Guild_Id;
         if (gid is null) return;
         _cache.UpsertChannel(gid.Value, thread);
-        DiscordGuild guild = _cache.TryGetGuild(gid.Value, out DiscordGuild g) ? g : new DiscordGuild { Id = gid.Value, Name = string.Empty };
+        DiscordGuild guild = GuildOrStandIn(gid.Value);
         DiscordEvents.RaiseThreadCreated(this, new ThreadEvent { Thread = thread, Guild = guild });
     }
 
@@ -3684,7 +4622,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         ulong? gid = thread.Guild_Id;
         if (gid is null) return;
         _cache.UpsertChannel(gid.Value, thread);
-        DiscordGuild guild = _cache.TryGetGuild(gid.Value, out DiscordGuild g) ? g : new DiscordGuild { Id = gid.Value, Name = string.Empty };
+        DiscordGuild guild = GuildOrStandIn(gid.Value);
         DiscordEvents.RaiseThreadUpdated(this, new ThreadEvent { Thread = thread, Guild = guild });
     }
 
@@ -3693,45 +4631,67 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         ulong? gid = thread.Guild_Id;
         if (gid is null) return;
         _cache.RemoveChannel(gid.Value, thread.Id);
-        DiscordGuild guild = _cache.TryGetGuild(gid.Value, out DiscordGuild g) ? g : new DiscordGuild { Id = gid.Value, Name = string.Empty };
+        ContextOperations.Bind(thread);
+        DiscordGuild guild = GuildOrStandIn(gid.Value);
         DiscordEvents.RaiseThreadDeleted(this, new ThreadEvent { Thread = thread, Guild = guild });
     }
 
     private void OnGuildMemberAdd(object? sender, GatewayMemberEvent e)
     {
         _cache.UpsertMember(e.GuildId, e.Member);
-        DiscordGuild guild = _cache.TryGetGuild(e.GuildId, out DiscordGuild g) ? g : new DiscordGuild { Id = e.GuildId, Name = string.Empty };
+        DiscordGuild guild = GuildOrStandIn(e.GuildId);
         DiscordEvents.RaiseMemberJoined(this, new MemberEvent { Member = e.Member, User = e.Member.User, Guild = guild });
     }
 
     private void OnGuildMemberUpdate(object? sender, GatewayMemberEvent e)
     {
         _cache.UpsertMember(e.GuildId, e.Member);
-        DiscordGuild guild = _cache.TryGetGuild(e.GuildId, out DiscordGuild g) ? g : new DiscordGuild { Id = e.GuildId, Name = string.Empty };
+        DiscordGuild guild = GuildOrStandIn(e.GuildId);
         DiscordEvents.RaiseMemberUpdated(this, new MemberEvent { Member = e.Member, User = e.Member.User, Guild = guild });
     }
 
     private void OnGuildMemberRemove(object? sender, GatewayMemberEvent e)
     {
         _cache.RemoveMember(e.GuildId, e.Member.User.Id);
-        DiscordGuild guild = _cache.TryGetGuild(e.GuildId, out DiscordGuild g) ? g : new DiscordGuild { Id = e.GuildId, Name = string.Empty };
+        ContextOperations.Bind(e.Member);
+        DiscordGuild guild = GuildOrStandIn(e.GuildId);
         DiscordEvents.RaiseMemberLeft(this, new MemberEvent { Member = e.Member, User = e.Member.User, Guild = guild });
     }
 
     private void OnGuildMembersChunk(object? sender, GuildMembersChunkEvent e)
     {
-        // Raise public event
-        DiscordEvents.RaiseGuildMembersChunk(this, e);
-
-        // Accumulate members from all chunks
+        // The members belong to this bot and to its cached server before a handler sees them (as for a member that joined),
+        // so member.KickAsync() acts through this bot and member.Guild is the server. Bound first: a server that isn't
+        // cached keeps no members, but the members are still given to the handlers. (Raw mode wires no chunk event, and
+        // binds without a server if it ever did.)
+        ContextOperations.Bind(e.Members);
         _cache.UpsertMembers(e.GuildId, e.Members);
+
+        // The event's server and its members' server are the same object, as the event documents: the cached server, or for
+        // a server that isn't cached (the cache set none on its members) the stand-in bound to this bot. Raw mode has no server.
+        DiscordGuild? chunkGuild = _cache.Disabled ? null : GuildOrStandIn(e.GuildId);
+        if (chunkGuild is not null)
+        {
+            foreach (DiscordMember member in e.Members)
+            {
+                member.Guild = chunkGuild;
+            }
+        }
+
+        // Raise public event
+        DiscordEvents.RaiseGuildMembersChunk(this, chunkGuild is null ? e : e with { Guild = chunkGuild });
 
         _logger.Log(LogLevel.Debug, $"Received member chunk {e.ChunkIndex + 1}/{e.ChunkCount} for guild {e.GuildId} ({e.Members.Length} members)");
 
-        // Check if this was the last chunk
-        if (e.ChunkIndex == e.ChunkCount - 1 && _pendingMemberChunks.TryRemove(e.GuildId, out int _) && _cache.TryGetGuild(e.GuildId, out DiscordGuild guild))
+        // The last chunk of the library's own request ends its wait. A chunk of anyone else's request for the same server
+        // (an app's SendRawAsync, a hosted client's) has another nonce, or none, and must not: GuildReady would come early.
+        if (e.ChunkIndex == e.ChunkCount - 1
+            && _pendingMemberChunks.TryGetValue(e.GuildId, out int request)
+            && string.Equals(e.Nonce, MemberRequestNonce(request), StringComparison.Ordinal)
+            && _pendingMemberChunks.TryRemove(new KeyValuePair<ulong, int>(e.GuildId, request))
+            && _cache.TryGetGuild(e.GuildId, out DiscordGuild guild))
         {
-            _logger.Log(LogLevel.Information, $"Guild {guild.Name} ({e.GuildId}) is fully loaded");
+            _logger.Log(LogLevel.Information, $"Guild {LogText.Body(guild.Name)} ({e.GuildId}) is fully loaded");
             DiscordEvents.RaiseGuildReady(this, new GuildEvent { Guild = guild });
         }
     }
@@ -3739,14 +4699,34 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     private void OnGuildBanAdd(object? sender, GatewayUserEvent e)
     {
         _cache.RemoveMember(e.GuildId, e.User.Id);
-        DiscordGuild guild = _cache.TryGetGuild(e.GuildId, out DiscordGuild g) ? g : new DiscordGuild { Id = e.GuildId, Name = string.Empty };
+        ContextOperations.Bind(e.User);
+        DiscordGuild guild = GuildOrStandIn(e.GuildId);
         DiscordEvents.RaiseBanAdded(this, new BanEvent { User = e.User, Guild = guild, Member = null });
     }
 
     private void OnGuildBanRemove(object? sender, GatewayUserEvent e)
     {
-        DiscordGuild guild = _cache.TryGetGuild(e.GuildId, out DiscordGuild g) ? g : new DiscordGuild { Id = e.GuildId, Name = string.Empty };
+        ContextOperations.Bind(e.User);
+        DiscordGuild guild = GuildOrStandIn(e.GuildId);
         DiscordEvents.RaiseBanRemoved(this, new BanEvent { User = e.User, Guild = guild, Member = null });
+    }
+
+    /// <summary>
+    /// Raw mode's bot user, from READY (raised by the gateway) and USER_UPDATE (read from the raw dispatch, which raw
+    /// mode doesn't parse). Only BotUser changes: raw mode has no cache, no DiscordContext and no typed events.
+    /// </summary>
+    private void OnRawModeBotUser(object? sender, DiscordUser u) => _botUser = u;
+
+    private void ReadRawModeBotUser(JsonElement data)
+    {
+        try
+        {
+            if (data.Deserialize(_json.GetTypeInfo(typeof(DiscordUser))) is DiscordUser { Id: not 0 } user) _botUser = user;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or NotSupportedException)
+        {
+            _logger.Log(LogLevel.Warning, $"Couldn't read the bot's user from USER_UPDATE: {LogText.Body(ex.Message)}");
+        }
     }
 
     private void OnUserUpdate(object? sender, DiscordUser u)
@@ -3754,15 +4734,15 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         _botUser = u; // Store bot's own user
         _cache.UpsertUser(u); // Cache bot user so it's accessible via DiscordContext
 
-        // Update DiscordContext.BotUser reference
-        DiscordContext.SetProvider(this, u, _cache);
+        // Update DiscordContext.BotUser, only while this bot is the registered one
+        DiscordContext.UpdateBotUser(this, u);
 
         DiscordEvents.RaiseBotUserUpdated(this, new BotUserEvent { User = u });
     }
 
     private void OnGuildAuditLogEntryCreate(object? sender, GatewayAuditLogEvent e)
     {
-        DiscordGuild guild = _cache.TryGetGuild(e.GuildId, out DiscordGuild g) ? g : new DiscordGuild { Id = e.GuildId, Name = string.Empty };
+        DiscordGuild guild = GuildOrStandIn(e.GuildId);
         DiscordUser? user = null;
         if (e.Entry.user_id != null && ulong.TryParse(e.Entry.user_id, NumberStyles.None, CultureInfo.InvariantCulture, out ulong uid) && _cache.TryGetUser(uid, out DiscordUser u))
             user = u;
@@ -3804,7 +4784,11 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         if (_rawMode)
         {
             // Raw mode: connection lifecycle and interactions only, so handlers run. No other typed events, so nothing reaches the cache.
+            // The bot's own user (from READY) is kept, so BotUser and IsCurrentBot work.
             _gateway.InteractionCreate += OnInteractionCreate;
+            _gateway.UserUpdate += OnRawModeBotUser;
+            // A fresh session sends the servers again: the ones left while offline must not stay in the index
+            _gateway.SessionReset += (_, _) => ForgetServersOfShard(0, 1);
             _gateway.SessionResumed += OnSessionResumed;
             _gateway.Disconnected += OnDisconnected;
             _gateway.Error += OnError;
@@ -3813,7 +4797,11 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         _gateway.SessionResumed += OnSessionResumed;
         _gateway.Disconnected += OnDisconnected;
         _gateway.Error += OnError;
-        _gateway.SessionReset += (_, _) => _cache.ResetAll();
+        _gateway.SessionReset += (_, _) =>
+        {
+            _cache.ResetAll();
+            ForgetServersOfShard(0, 1); // the fresh session sends the servers again; ones left while offline must not stay
+        };
 
         WireThreadAndPinEvents(_gateway);
 
@@ -3916,47 +4904,58 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         _gateway.MessageReactionRemoveEmoji += OnMessageReactionRemoveEmoji;
     }
 
+    private readonly TaskCompletionSource _shutdownDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     /// <summary>
-    /// Disposes managed resources asynchronously.
+    /// Stops the bot and disposes of resources: the same as <see cref="StopAsync"/>, so a bot that is only disposed
+    /// (await using) still sends its queued messages, puts back slow mode and closes its connections cleanly.
+    /// Never throws. A second call waits for the first to finish.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposedState, 1) != 0) return;
-        _logger.Logged -= _onLoggerLogged;
-        if (_onProviderAdded is not null) GeneratedRegistry.ProviderAdded -= _onProviderAdded;
-        if (_onOwnerHandlerAdded is not null) OwnerEventRegistry.Added -= _onOwnerHandlerAdded;
-        _cts.Cancel();
-
-        Task[] pending = _fireAndForgetTasks.Keys.ToArray();
-        if (pending.Length > 0)
+        bool first;
+        Task? starting = null;
+        CancellationTokenSource? startCancel = null;
+        lock (_lifecycle)
         {
-            try
+            first = Interlocked.Exchange(ref _disposedState, 1) == 0;
+            if (first)
             {
-                await Task.WhenAll(pending).WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Best effort shutdown
+                // From here the start in progress (if any) leaves its token to this stop, which cancels and disposes it
+                starting = _startRun;
+                startCancel = _startCancel;
             }
         }
-
-        if (Hosting is not null) await Hosting.DisposeAsync().ConfigureAwait(false);
-        _singleShard?.Dispose();
-        _gateway?.Dispose();
-        _shardManager?.Dispose();
-        _coordinator?.Dispose();
-        _worker?.Dispose();
-        _rest.Dispose();
-        _cts.Dispose();
-        DiscordContext.ClearProvider();
+        if (!first)
+        {
+            await _shutdownDone.Task.ConfigureAwait(false);
+            return;
+        }
+        try
+        {
+            if (starting is not null)
+            {
+                // The start stops what it is doing, and is waited for before anything closes, so nothing it opens stays open
+                await ShutdownStepAsync("cancel the start in progress", () => { startCancel!.Cancel(); return Task.CompletedTask; }).ConfigureAwait(false);
+                await ShutdownStepAsync("wait for the start in progress to end", () => starting.WaitAsync(LoopStopWait)).ConfigureAwait(false);
+                if (starting.IsCompleted) startCancel!.Dispose();
+            }
+            await ShutdownAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _shutdownDone.TrySetResult();
+        }
     }
 
     /// <summary>
-    /// Disposes of managed resources. Prefer <see cref="DisposeAsync"/> when possible.
+    /// Disposes of managed resources. Prefer <see cref="DisposeAsync"/> when possible: this blocks the calling thread
+    /// while queued messages are sent and the connections close. It also waits for running handlers (up to 30 seconds), so
+    /// don't call it from one of this bot's own handlers: it would wait for itself, as <see cref="StopAsync"/> says.
     /// </summary>
     public void Dispose()
     {
-        DisposeAsync().GetAwaiter().GetResult();
+        DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
 
     /// <summary>
@@ -3972,6 +4971,36 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     {
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(options.Token)) throw new InvalidOperationException("Token is required");
+        if (!Enum.IsDefined(options.ShardMode))
+            throw new ArgumentOutOfRangeException(nameof(options), "ShardMode isn't a known value.");
+        // A distributed node gets its shards, and so the shard count, from the coordinator: a count or shard of its own would
+        // make every shard calculation of the node wrong, so it is refused (the builder's last shard-mode call wins completely, for the same reason)
+        if (options.ShardMode == ShardMode.Distributed && (options.ShardId is not null || options.TotalShards is not null))
+            throw new ArgumentException("ShardId and TotalShards are for SingleProcess sharding. With ShardMode.Distributed the coordinator decides the shards and their count: leave both null.", nameof(options));
+        // The same checks as the builder's WithShards, WithSharding and ForServer, so both ways refuse the same settings
+        if (options.TotalShards is { } total && total < 1)
+            throw new ArgumentOutOfRangeException(nameof(options), $"TotalShards must be at least 1; it is {total}. Leave it null to use Discord's recommended count.");
+        if (!options.RunAllShards && options.ShardId is { } shard && (shard < 0 || (options.TotalShards is { } of && shard >= of)))
+            throw new ArgumentOutOfRangeException(nameof(options), $"ShardId {shard} must be 0 or more and less than TotalShards.");
+        if (options.Server == 0)
+            throw new ArgumentOutOfRangeException(nameof(options), "Server can't be 0. Leave it null for a bot in every server it is in.");
+        if (!Enum.IsDefined(options.CommandRegistration))
+            throw new ArgumentOutOfRangeException(nameof(options), "CommandRegistration isn't a known value.");
+        // The same worker ID checks as the builder's WithDistributedWorker, made here rather than when the cluster refuses it
+        if (options.ShardMode == ShardMode.Distributed && options.CoordinatorUrl is not null && options.WorkerId is { } workerId)
+        {
+            if (!ClusterId.IsValidId(workerId))
+                throw new ArgumentException($"WorkerId must be 1 to {ClusterId.MaxIdLength} characters with no spaces, control characters or invisible formatting characters.", nameof(options));
+            if (string.Equals(workerId, ShardCoordinator.OriginalCoordinatorId, StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException($"WorkerId '{ShardCoordinator.OriginalCoordinatorId}' is the coordinator's own ID; give the worker another one.", nameof(options));
+        }
+        if (options.WorkerMaxShards is <= 0)
+            throw new ArgumentOutOfRangeException(nameof(options), options.WorkerMaxShards, "WorkerMaxShards must be at least 1, or null for no limit.");
+        if (options.MinimumClusterSize < 0)
+            throw new ArgumentOutOfRangeException(nameof(options), options.MinimumClusterSize, "MinimumClusterSize can't be negative; 0 means no minimum.");
+        options.HeavyServers?.Validate(nameof(options));
+        options.MessageQueue?.Validate();
+        options.ServerHosting?.Validate();
 
         DiscordBot bot = new(
             options.Token,
@@ -3991,19 +5020,20 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             options.WorkerId,
             options.SynchronizationContext,
             options.EnableGatewayDebug,
-            DiscordAddresses.Resolve(options.ApiBaseUrl, options.GatewayUrl, options.UseProxy),
+            DiscordAddresses.Resolve(options.ApiBaseUrl, options.GatewayUrl, options.UseProxy, options.HostCertificatePin, options.HostCertificateFile, options.EncryptPlainConnections),
             options.RunAllShards && options.ShardMode == ShardMode.SingleProcess,
             options.RawMode,
             options.HeavyServers,
             options.MessageQueue,
-            options.ServerHosting);
+            options.ServerHosting,
+            options.Services,
+            options.MinimumClusterSize,
+            options.WorkerMaxShards);
 
         bot._homeServer = options.Server ?? 0;
-        bot._registration = Enum.IsDefined(options.CommandRegistration) ? options.CommandRegistration
-            : throw new ArgumentOutOfRangeException(nameof(options), "CommandRegistration isn't a known value.");
+        bot._registration = options.CommandRegistration;
         bot.RegisterGeneratedProviders();
         bot.WireOwnerHandlers(options.TrustedAssemblies);
-        HandlerServices.Configure(options.Services, bot);
         return bot;
     }
 
@@ -4013,7 +5043,18 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     private void RegisterGeneratedProviders()
     {
         // Code that registers later (loaded while running) is picked up too
-        _onProviderAdded = provider => AddProvider(provider, resync: true);
+        _onProviderAdded = provider =>
+        {
+            // Runs on the thread that registered the provider: its failure is this bot's to report, and doesn't reach that caller
+            try
+            {
+                AddProvider(provider, resync: true);
+            }
+            catch (Exception ex)
+            {
+                _logger.Log(LogLevel.Warning, $"Couldn't add the commands of a generated provider that registered later: {LogText.Body(ex.Message)}", ex);
+            }
+        };
         GeneratedRegistry.ProviderAdded += _onProviderAdded;
         foreach (IGeneratedManifestProvider provider in GeneratedRegistry.Providers)
             AddProvider(provider, resync: false);
@@ -4036,15 +5077,38 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             if (!_providerManifests.TryAdd(provider, manifest)) return false;
         }
         RegisterGeneratedHandlers(manifest);
+        // RemoveCommands may have taken the provider off between the two steps above, and then found nothing of it to
+        // unregister: what was registered since would stay, unknown to the bot, so it is taken off again
+        bool kept;
+        lock (_manifestGate) kept = _providerManifests.TryGetValue(provider, out IGeneratedManifest? current) && ReferenceEquals(current, manifest);
+        if (!kept)
+        {
+            UnregisterManifestHandlers(manifest);
+            return false;
+        }
         if (resync) CommandsChanged();
         return true;
+    }
+
+    /// <summary>Takes a manifest's handlers off the bot's command, autocomplete and component services, and off its definitions.</summary>
+    private void UnregisterManifestHandlers(IGeneratedManifest manifest)
+    {
+        lock (_manifestGate)
+        {
+            _generatedManifests.Remove(manifest);
+            _definitionsForGuild = null;
+            _globalDefinitions = null;
+        }
+        _slashCommands.UnregisterGeneratedManifest(manifest);
+        _autocomplete.UnregisterGenerated(manifest);
+        _components.UnregisterGenerated(manifest.Components);
     }
 
     /// <summary>
     /// Adds the attribute commands, buttons, modals and autocomplete in an assembly loaded while the bot runs, such as a
     /// plugin, and registers its commands in the bot's servers (its one server with ForServer). Code that registers by
     /// itself when first used is picked up without this call; this makes sure, for an assembly nothing has touched yet.
-    /// Returns how many sets of handlers were added (0 if they already were).
+    /// Returns how many sets of handlers were added (0 if they already were). On a stopped bot nothing is sent to Discord.
     /// Example: bot.AddCommands(pluginAssembly);
     /// </summary>
     public int AddCommands(System.Reflection.Assembly assembly)
@@ -4063,13 +5127,26 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
 
     /// <summary>
     /// Removes the attribute handlers of an assembly, such as a plugin being unloaded, and takes its commands out of the
-    /// bot's servers. Nothing in the library keeps the assembly alive afterwards, so it can be unloaded. Load it again
-    /// (a new load) to add it back. Returns how many sets of handlers were removed.
+    /// bot's servers. This bot's instances of its handler classes are released. Its owner-only handlers ([OnRawEvent] and
+    /// the rest) come off too, and if it was trusted (TrustAssembly) it no longer is. Its [On...] event handlers, its modal
+    /// forms and its [OnCommandError] handler are removed too. The library's registries forget the assembly for every bot in the process, so
+    /// call this on each bot that uses it. Nothing in this bot keeps the assembly alive afterwards, so it can be
+    /// unloaded once nothing else does. Load it again to add it back: a new load is a new assembly, so call
+    /// <see cref="TrustAssembly"/> with it if its owner-only handlers should run, and <see cref="AddCommands"/>.
+    /// Returns how many sets of handlers were removed. On a stopped bot the handlers are still removed (so the assembly
+    /// can be unloaded) and nothing is sent to Discord.
     /// Example: bot.RemoveCommands(pluginAssembly);
     /// </summary>
     public int RemoveCommands(System.Reflection.Assembly assembly)
     {
         ArgumentNullException.ThrowIfNull(assembly);
+        DetachOwnerHandlers(assembly);
+        OwnerEventRegistry.Forget(assembly);
+        // Its [On...] handlers come off DiscordEvents before its class instances are released below, so no event
+        // creates them again; its forms and its [OnCommandError] handler go too
+        GeneratedEvents.Forget(assembly);
+        ModalFormRegistry.Forget(assembly);
+        CommandErrorHandlers.Forget(assembly);
         List<IGeneratedManifest> removed = [];
         lock (_manifestGate)
         {
@@ -4083,15 +5160,41 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             _definitionsForGuild = null;
             _globalDefinitions = null;
         }
-        foreach (IGeneratedManifest manifest in removed)
-        {
-            _slashCommands.UnregisterGeneratedManifest(manifest);
-            _autocomplete.UnregisterGenerated(manifest);
-            _components.UnregisterGenerated(manifest.Components);
-        }
+        foreach (IGeneratedManifest manifest in removed) UnregisterManifestHandlers(manifest);
         GeneratedRegistry.Forget(assembly);
+        _handlers.Forget(assembly);
+        HandlerScope.Unbound.Forget(assembly);
         if (removed.Count > 0) CommandsChanged();
         return removed.Count;
+    }
+
+    /// <summary>
+    /// Lets the owner-only handlers ([OnRawEvent], [OnShardConnected] and the rest) of an assembly loaded while the bot
+    /// runs, such as a plugin (or a plugin loaded again after <see cref="RemoveCommands"/>), run on this bot, as
+    /// Builder.TrustAssembly does at build time. Its handlers already registered are connected now, and the ones it
+    /// registers later (when its code first runs, or through <see cref="AddCommands"/>) as they arrive. Returns how many
+    /// handlers were connected now. Trusting an assembly already trusted connects nothing new. A stopped bot throws
+    /// ObjectDisposedException.
+    /// Example: bot.TrustAssembly(pluginAssembly); bot.AddCommands(pluginAssembly);
+    /// </summary>
+    public int TrustAssembly(System.Reflection.Assembly assembly)
+    {
+        ArgumentNullException.ThrowIfNull(assembly);
+        ObjectDisposedException.ThrowIf(_disposedState != 0, this);
+        int connected = 0;
+        // One step under the gate (it is re-entrant, and AttachOwnerHandler takes it too), so a handler the assembly
+        // registers meanwhile is connected once, here or by the registry's Added event
+        lock (_ownerGate)
+        {
+            if (Array.IndexOf(_ownerAssemblies, assembly) < 0) _ownerAssemblies = [.. _ownerAssemblies, assembly];
+            foreach (OwnerEventHandler handler in OwnerEventRegistry.Handlers)
+            {
+                if (handler.Assembly != assembly || handler.Forgotten || _ownerAttached.ContainsKey(handler)) continue;
+                AttachOwnerHandler(handler);
+                if (_ownerAttached.ContainsKey(handler)) connected++;
+            }
+        }
+        return connected;
     }
 
     public sealed class Builder
@@ -4123,7 +5226,12 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         private string? _apiBaseUrl;
         private string? _gatewayUrl;
         private bool _useProxy = true;
+        private string? _hostCertificatePin;
+        private string? _hostCertificateFile;
+        private bool _encryptPlainConnections;
         private IServiceProvider? _services;
+        private int _minimumClusterSize;
+        private int? _workerMaxShards;
         private bool _allShards;
         private bool _rawMode;
         private HeavyServerSettings? _heavyServers;
@@ -4146,7 +5254,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         /// <summary>
         /// Turns on the built-in host, so other bots (clients) can run through this one, each seeing only its own server.
         /// Add clients with bot.Hosting!.AddClient after building. See <see cref="ServerHosting"/>.
-        /// Example: builder.WithServerHosting(new ServerHostingOptions { ListenAddress = "https://+:9443/" })
+        /// Example: builder.WithServerHosting(new ServerHostingOptions { ListenAddress = "https://+:9443/", PublicAddress = "https://bots.example.com:9443", CertificatePath = "fullchain.pem", CertificateKeyPath = "privkey.pem" })
         /// </summary>
         public Builder WithServerHosting(ServerHostingOptions options)
         {
@@ -4176,17 +5284,19 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         public Builder WithHeavyServers(HeavyServerSettings settings)
         {
             ArgumentNullException.ThrowIfNull(settings);
-            settings.Validate();
+            settings.Validate(nameof(settings));
             _heavyServers = settings;
             return this;
         }
 
         /// <summary>
         /// Raw mode, for a bot that forwards Discord's events rather than handling them, such as a proxy.
-        /// Every dispatch arrives through bot.RawEventReceived as Discord sent it. Typed events,
-        /// command and component handlers, the cache (including writes from REST calls), startup preloads and
-        /// DiscordContext are all off. Send with SendRawAsync, SendRawToShardAsync, SendRawToAllShardsAsync
-        /// and SendRawRestAsync.
+        /// Every dispatch arrives through bot.RawEventReceived as Discord sent it. Interactions are still parsed, so
+        /// attribute and mapped command, autocomplete, button and modal handlers run, DiscordEvents.InteractionCreated
+        /// is raised, and so are the connection events (Connected, Disconnected, SessionResumed, Error and the bot's
+        /// shard events). Every other typed event, the cache (including writes from REST calls), startup preloads
+        /// and DiscordContext are off, so handlers find nothing cached. Send with SendRawAsync, SendRawToShardAsync,
+        /// SendRawToAllShardsAsync and SendRawRestAsync.
         /// Example: builder.WithShards().WithRawMode()
         /// </summary>
         public Builder WithRawMode()
@@ -4204,15 +5314,29 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         public Builder WithShards(int? totalShards = null)
         {
             if (totalShards is { } total) ArgumentOutOfRangeException.ThrowIfLessThan(total, 1);
-            _shardMode = ShardMode.SingleProcess;
-            _allShards = true;
-            _shardId = null;
-            _totalShards = totalShards;
+            SetShardMode(ShardMode.SingleProcess, allShards: true, shardId: null, totalShards);
             return this;
         }
 
         /// <summary>
-        /// Lets handler classes receive services through their constructors.
+        /// Sets the whole shard mode at once, so the last of WithShards, WithSharding, WithDistributedCoordinator and
+        /// WithDistributedWorker wins completely: nothing an earlier call set (a shard ID, a shard count, a coordinator
+        /// address, a worker ID) is left to change what the last one means.
+        /// </summary>
+        private void SetShardMode(ShardMode mode, bool allShards, int? shardId, int? totalShards, string? coordinatorUrl = null, string? listenUrl = null, string? workerId = null)
+        {
+            _shardMode = mode;
+            _allShards = allShards;
+            _shardId = shardId;
+            _totalShards = totalShards;
+            _coordinatorUrl = coordinatorUrl;
+            _workerListenUrl = listenUrl;
+            _workerId = workerId;
+        }
+
+        /// <summary>
+        /// Lets handler classes receive services through their constructors. Each bot has its own instance of each
+        /// handler class, built from that bot's services the first time the bot uses the class.
         /// The bot itself is always available as DiscordBot or IDiscordBot, without this.
         /// Example: builder.WithServices(serviceProvider);
         /// </summary>
@@ -4274,6 +5398,11 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
 
         /// <summary>
         /// Preload caches on Start using REST. Members require the GuildMembers intent and can be heavy.
+        /// Off unless this is called (DiscordBotOptions has the same defaults); the cache fills from Discord's server
+        /// events either way. Ignored in raw mode. It keeps only the servers whose events reach this process, so it is
+        /// ignored on a distributed coordinator (which runs no shard), and a distributed worker runs it once, when its
+        /// first shard exists, for the servers of the shards it runs by then: the servers of a shard it is given later
+        /// are filled by their GUILD_CREATE, and their members are not preloaded.
         /// Example: builder.WithPreloadOnStart(guilds: true, channels: true, members: false);
         /// </summary>
         public Builder WithPreloadOnStart(bool guilds = true, bool channels = true, bool members = false)
@@ -4298,7 +5427,8 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         /// <summary>
         /// Says which one Discord server this bot is for, such as a bot running through a host (Nebula's, the built-in
         /// one or a developer's own) for its own server. Its attribute commands are registered in that server, by its
-        /// ID, as soon as it starts, and nowhere else; handlers work as usual, raw mode included.
+        /// ID, as soon as it starts, and nowhere else: it has no global list, so [Global] and WithCommandRegistration
+        /// have no effect, and SyncGlobalCommandsAsync throws. Handlers work as usual, raw mode included. 0 is refused.
         /// Example: builder.ForServer(guildId)
         /// </summary>
         public Builder ForServer(ulong guildId)
@@ -4311,11 +5441,14 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         private ulong _homeServer;
 
         /// <summary>
-        /// Where the bot registers its attribute commands: Global (the default), one list for every server, sent once
-        /// at start, which Discord can take up to an hour to show; or PerServer, each server's own list, sent as it
-        /// arrives, which shows changes at once. [Global] on a command makes it global either way, and [ServerList]
-        /// keeps a command in its listed servers either way. A bot for one server (ForServer) ignores this.
-        /// Commands can't be used in DMs unless marked [Global(AllowDMs = true)].
+        /// Where the bot registers its attribute commands. Global (the default): one global list, sent once at start,
+        /// which Discord can take up to an hour to show; each server also gets its own list as it arrives at every start
+        /// (its server-only [ServerList] commands, or an empty list when it has none, which removes server commands left
+        /// from an earlier version or setting), so it costs one low-priority call per server at start. PerServer: each
+        /// server gets its own list with the bot's attribute commands as it arrives at every start, which shows changes at
+        /// once, at the same cost of one low-priority call per server at start. [Global] or [UserInstallable] on a command
+        /// makes it global either way, and [ServerList] keeps a command in its listed servers either way. A bot for one
+        /// server (ForServer) ignores this. Commands can't be used in DMs unless marked [Global(AllowDMs = true)].
         /// Example: builder.WithCommandRegistration(CommandRegistration.PerServer)
         /// </summary>
         public Builder WithCommandRegistration(CommandRegistration registration)
@@ -4346,24 +5479,49 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             ArgumentOutOfRangeException.ThrowIfLessThan(totalShards, 1);
             if (shardId >= totalShards) throw new ArgumentException($"ShardId {shardId} must be less than TotalShards {totalShards}");
 
-            _shardMode = ShardMode.SingleProcess;
-            _allShards = false;
-            _shardId = shardId;
-            _totalShards = totalShards;
+            SetShardMode(ShardMode.SingleProcess, allShards: false, shardId, totalShards);
             return this;
         }
 
         /// <summary>
         /// Configures distributed sharding as the cluster's coordinator. Run one coordinator process;
-        /// if it is lost, a worker takes over until it is back.
+        /// if it is lost, a worker takes over until it is back. The address is http:// (cluster traffic is signed and
+        /// encrypted by the cluster itself, so no certificate is needed).
         /// Example: builder.WithDistributedCoordinator(listenUrl: "http://+:8443/")
         /// </summary>
         public Builder WithDistributedCoordinator(string listenUrl)
         {
             if (string.IsNullOrWhiteSpace(listenUrl)) throw new ArgumentNullException(nameof(listenUrl));
 
-            _shardMode = ShardMode.Distributed;
-            _workerListenUrl = listenUrl;
+            SetShardMode(ShardMode.Distributed, allShards: false, shardId: null, totalShards: null, listenUrl: listenUrl);
+            return this;
+        }
+
+        /// <summary>
+        /// For the distributed coordinator: the smallest number of members (the coordinator and its workers) the cluster
+        /// has. A coordinator renews leases only after hearing from more than half of the members it knows, or of this
+        /// number when it is larger. Set it to the number of machines the cluster normally runs, so a coordinator that
+        /// restarts where it can't reach most of them can't start shards that a worker's temporary coordinator already
+        /// runs. 0 (the default) means no minimum. Set it too high and no shard starts (this is logged).
+        /// Example: builder.WithDistributedCoordinator("http://+:8443/").WithMinimumClusterSize(4)
+        /// </summary>
+        public Builder WithMinimumClusterSize(int members)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(members);
+            _minimumClusterSize = members;
+            return this;
+        }
+
+        /// <summary>
+        /// For a distributed worker: the most shards the coordinator gives this worker. Shards no worker has room for
+        /// don't run, so the workers' limits together must cover the shard count. Without it the worker has no limit.
+        /// Example: builder.WithDistributedWorker("http://192.168.1.100:8443/", "http://+:8080/", "worker-1").WithWorkerShardLimit(16)
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxShards"/> is less than 1.</exception>
+        public Builder WithWorkerShardLimit(int maxShards)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(maxShards, 1);
+            _workerMaxShards = maxShards;
             return this;
         }
 
@@ -4376,24 +5534,34 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         {
             if (string.IsNullOrWhiteSpace(listenUrl)) throw new ArgumentNullException(nameof(listenUrl));
 
-            _shardMode = ShardMode.Distributed;
-            _workerListenUrl = listenUrl;
+            SetShardMode(ShardMode.Distributed, allShards: false, shardId: null, totalShards: null, listenUrl: listenUrl);
             return this;
         }
 
         /// <summary>
-        /// Configures distributed sharding as a worker node.
+        /// Configures distributed sharding as a worker node. The worker ID is 1 to 128 characters with no spaces, control
+        /// characters or invisible formatting characters, and isn't "coordinator" (the coordinator's own ID). Without
+        /// one, the machine name and the listen address's port are used (for example "BUILD01-8080"), so a worker that
+        /// crashes and is started again on the same machine and port comes back as the same member. An ID you give must
+        /// be stable in the same way: the same on every start of the same worker. An ID that changes with each start
+        /// (a random part, a container ID) makes every restart a new member, and the crashed one stays on the
+        /// coordinator's member list, counted toward the majority it needs to renew any lease, until it is dropped, which
+        /// the coordinator only does while it has that majority. Two machines that have the same name and listen on the
+        /// same port get the same default ID: give each its own ID there, or the one that started earlier is refused
+        /// (the coordinator answers 409 and logs it) and runs no shard.
         /// Example: builder.WithDistributedWorker(coordinatorUrl: "http://192.168.1.100:8080/", listenUrl: "http://+:8080/", workerId: "worker-1")
         /// </summary>
+        /// <exception cref="ArgumentException">The worker ID breaks one of those rules.</exception>
         public Builder WithDistributedWorker(string coordinatorUrl, string listenUrl, string? workerId = null)
         {
             if (string.IsNullOrWhiteSpace(coordinatorUrl)) throw new ArgumentNullException(nameof(coordinatorUrl));
             if (string.IsNullOrWhiteSpace(listenUrl)) throw new ArgumentNullException(nameof(listenUrl));
+            if (workerId is not null && !ClusterId.IsValidId(workerId))
+                throw new ArgumentException($"A worker ID must be 1 to {ClusterId.MaxIdLength} characters with no spaces, control characters or invisible formatting characters.", nameof(workerId));
+            if (string.Equals(workerId, ShardCoordinator.OriginalCoordinatorId, StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException($"'{ShardCoordinator.OriginalCoordinatorId}' is the coordinator's own ID; give the worker another one.", nameof(workerId));
 
-            _shardMode = ShardMode.Distributed;
-            _coordinatorUrl = coordinatorUrl;
-            _workerListenUrl = listenUrl;
-            _workerId = workerId ?? $"{Environment.MachineName}-{Guid.NewGuid():N}";
+            SetShardMode(ShardMode.Distributed, allShards: false, shardId: null, totalShards: null, coordinatorUrl, listenUrl, workerId ?? ClusterId.DefaultWorkerId(listenUrl));
             return this;
         }
 
@@ -4438,12 +5606,67 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         /// <summary>
         /// Chooses whether calls to Discord (or the addresses above) go through the system proxy
         /// (HttpClient.DefaultProxy): REST, the gateway and the coordinator's shard count lookup. On by default. Calls
-        /// between the nodes of a cluster always use the system proxy.
+        /// between the nodes of a cluster never use a proxy, whatever this is set to: a node is called at the address it
+        /// advertises, which a proxy would not reach.
         /// Example: builder.WithProxy(false)
         /// </summary>
         public Builder WithProxy(bool useProxy)
         {
             _useProxy = useProxy;
+            return this;
+        }
+
+        /// <summary>
+        /// Trusts the server at the addresses set with WithApiBaseUrl and WithGatewayUrl, such as a host
+        /// (ServerHosting) with a self-signed certificate, by the SHA-256 fingerprint of its certificate: 64 hex digits,
+        /// any case, colons between the pairs allowed. The host logs it at start and shows it as
+        /// ServerHosting.CertificateFingerprint. The certificate must match it exactly and be in date; its name and issuer
+        /// aren't checked. Applies to REST calls and gateway connections to those https:// and wss:// addresses only,
+        /// never to Discord's. When the host's certificate is replaced, its fingerprint changes and this must be
+        /// updated. Use this or WithHostCertificateFile. Checked when the bot is built.
+        /// Example: builder.WithApiBaseUrl("https://bots.example.com:9443/api/v10").WithGatewayUrl("wss://bots.example.com:9443/gateway").WithHostCertificatePin("3A:F1:...")
+        /// </summary>
+        public Builder WithHostCertificatePin(string sha256Fingerprint)
+        {
+            _hostCertificatePin = sha256Fingerprint ?? throw new ArgumentNullException(nameof(sha256Fingerprint));
+            return this;
+        }
+
+        /// <summary>
+        /// Trusts the server at the addresses set with WithApiBaseUrl and WithGatewayUrl by a certificate file, PEM or
+        /// DER (.crt, .cer, .pem): the certificates in it are the only trusted roots for those addresses, and nothing is
+        /// added to the system's certificate store. Give it the host's own certificate (ServerHosting.ExportCertificatePem)
+        /// or the root of your own certificate authority. The server's certificate must chain to it, be in date (an ended
+        /// one is refused) and name the address's host; the name isn't checked when the server's certificate is the one in
+        /// the file. Revocation isn't checked. Applies to REST calls and gateway connections to those https:// and wss://
+        /// addresses only, never to Discord's. The file is read when the bot is built. Use this or WithHostCertificatePin.
+        /// Example: builder.WithApiBaseUrl("https://bots.example.com:9443/api/v10").WithGatewayUrl("wss://bots.example.com:9443/gateway").WithHostCertificateFile("host.crt")
+        /// </summary>
+        public Builder WithHostCertificateFile(string certificatePath)
+        {
+            _hostCertificateFile = certificatePath ?? throw new ArgumentNullException(nameof(certificatePath));
+            return this;
+        }
+
+        /// <summary>
+        /// Encrypts everything sent to and from a host (ServerHosting) at a plain http:// address set with WithApiBaseUrl
+        /// or ws:// address set with WithGatewayUrl, with this library's own encryption: REST calls (method, path, query,
+        /// headers and body) and their replies, and every gateway message both ways. The client key never travels in the
+        /// clear: both sides prove they know it with a signature, and agree new keys for each session (ECDH P-256,
+        /// AES-256-GCM, one key per direction). Someone on the way sees only the host's address, sizes and timing, and
+        /// can't read, change, replay or take part.
+        /// <para>
+        /// Off by default (plain addresses stay plain). When on, the bot refuses to connect to a host that doesn't offer
+        /// it, or doesn't know its key: REST calls throw HttpRequestException, and starting fails; nothing is ever sent
+        /// unencrypted instead. Only for those custom http:// and ws:// addresses: https://, wss:// and Discord's
+        /// addresses are already encrypted and stay as they are. The host needs no setting for it; with
+        /// ServerHostingOptions.RequireEncryption it takes only such clients.
+        /// </para>
+        /// Example: builder.WithApiBaseUrl("http://bots.example.com:9080/api/v10").WithGatewayUrl("ws://bots.example.com:9080/gateway").WithEncryptedPlainConnections()
+        /// </summary>
+        public Builder WithEncryptedPlainConnections(bool enabled = true)
+        {
+            _encryptPlainConnections = enabled;
             return this;
         }
 
@@ -4458,13 +5681,12 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
 
             DiscordBot bot = new(_token!, _intents, _json, _logger, _timeProvider, _preloadGuilds, _preloadChannels, _preloadMembers, _autoLoadFullGuildData,
                 _shardMode, _shardId, _totalShards, _coordinatorUrl, _workerListenUrl, _workerId, _synchronizationContext, _enableGatewayDebug,
-                DiscordAddresses.Resolve(_apiBaseUrl, _gatewayUrl, _useProxy), _allShards, _rawMode, _heavyServers, _messageQueueDefaults, _serverHosting);
+                DiscordAddresses.Resolve(_apiBaseUrl, _gatewayUrl, _useProxy, _hostCertificatePin, _hostCertificateFile, _encryptPlainConnections), _allShards, _rawMode, _heavyServers, _messageQueueDefaults, _serverHosting, _services, _minimumClusterSize, _workerMaxShards);
 
             bot._homeServer = _homeServer;
             bot._registration = _registration;
             bot.RegisterGeneratedProviders();
             bot.WireOwnerHandlers(_trustedAssemblies);
-            HandlerServices.Configure(_services, bot);
             return bot;
         }
     }
@@ -4487,19 +5709,36 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             _components.RegisterGenerated(ch);
     }
 
-    private async Task<DiscordGuild[]> GetAllCurrentUserGuildsAsync(CancellationToken ct)
+    /// <summary>The most pages of the bot's servers read at start: 500,000 pages of 200, 100 million servers.</summary>
+    internal const int MaxGuildPages = 500_000;
+
+    /// <summary>The most pages of one server's members read at start: 100,000 pages of 1000, 100 million members.</summary>
+    internal const int MaxMemberPages = 100_000;
+
+    /// <summary>
+    /// Every server the bot is in, page by page. Reading stops at a page whose last ID is the cursor it was asked with
+    /// (a well-behaved server always moves on), and after <see cref="MaxGuildPages"/> pages; what was read is returned.
+    /// </summary>
+    internal async Task<DiscordGuild[]> GetAllCurrentUserGuildsAsync(CancellationToken ct)
     {
         const int pageSize = 200;
         List<DiscordGuild> all = new(pageSize);
         ulong? after = null;
-        while (true)
+        for (int pages = 0; pages < MaxGuildPages; pages++)
         {
             string route = $"/users/@me/guilds?limit={pageSize}" + (after is null ? string.Empty : $"&after={after}");
             DiscordGuild[] page = await _rest.GetAsync<DiscordGuild[]>(route, ct).ConfigureAwait(false) ?? [];
+            if (page.Length > 0 && after is { } cursor && page[^1].Id == cursor)
+            {
+                _logger.Log(LogLevel.Warning, "Reading the bot's servers stopped: a page didn't move on from the one before.");
+                return all.ToArray();
+            }
             all.AddRange(page);
             if (page.Length < pageSize) return all.ToArray();
             after = page[^1].Id;
         }
+        _logger.Log(LogLevel.Warning, $"Reading the bot's servers stopped after {MaxGuildPages} pages.");
+        return all.ToArray();
     }
 
     private async Task PreloadAsync(CancellationToken ct)
@@ -4508,23 +5747,42 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         {
             if (_preloadGuilds || _preloadChannels || _preloadMembers)
             {
-                DiscordGuild[] guilds = await GetAllCurrentUserGuildsAsync(ct).ConfigureAwait(false);
+                long removals = _cache.RemovalStamp;
+                DiscordGuild[] listed = await GetAllCurrentUserGuildsAsync(ct).ConfigureAwait(false);
 
-                // These are partial guild objects, so they must not overwrite fuller data from GUILD_CREATE
+                // Only the servers this process runs: no event of another process's servers would keep a copy current, and
+                // the member and channel reads for them would be wasted calls and memory
+                DiscordGuild[] guilds = listed.Where(g => RunsShardOf(g.Id)).ToArray();
+
+                // These are partial guild objects, so they must not overwrite fuller data from GUILD_CREATE: they are added
+                // only where the cache has no server, in one step (a GUILD_CREATE between a check and a write would be overwritten).
+                // A server that was removed while the list was read (its answer may be older than its removal) stays out, and the
+                // channel and member reads below skip it; the removal of another server doesn't matter.
+                List<DiscordGuild> kept = new(guilds.Length);
+                int removed = 0;
                 foreach (DiscordGuild g in guilds)
                 {
-                    if (!_cache.TryGetGuild(g.Id, out _))
-                    {
-                        _cache.UpsertGuild(g);
-                    }
+                    if (_cache.TryAddGuild(g, removals) || !_cache.WasRemovedSince(g.Id, removals)) kept.Add(g);
+                    else removed++;
                 }
+                if (removed > 0)
+                    _logger.Log(LogLevel.Information, $"Cache preload left out {removed} server(s) that were removed while the server list was read.");
+                guilds = kept.ToArray();
 
+                // One server that Discord refuses (403, 404, a 5xx) doesn't stop the servers after it
                 if (_preloadChannels)
                 {
                     foreach (DiscordGuild g in guilds)
                     {
-                        var ch = await GetGuildChannelsAsync(g.Id.ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false);
-                        _cache.SetChannels(g.Id, ch);
+                        try
+                        {
+                            // Stores them itself, when no event changed the server's channels during the read
+                            await GetGuildChannelsAsync(g.Id.ToString(CultureInfo.InvariantCulture), ct).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                        {
+                            _logger.Log(LogLevel.Warning, $"Cache preload of the channels of server {g.Id} failed: {LogText.Body(ex.Message)}");
+                        }
                     }
                 }
 
@@ -4532,24 +5790,102 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
                 {
                     foreach (DiscordGuild g in guilds)
                     {
-                        List<DiscordMember> all = new(1024);
-                        string? after = null;
-                        while (true)
+                        try
                         {
-                            var page = (await ListGuildMembersAsync(g.Id.ToString(CultureInfo.InvariantCulture), 1000, after, ct).ConfigureAwait(false)).ToArray();
-                            if (page.Length == 0) break;
-                            all.AddRange(page);
-                            after = page[^1].User.Id.ToString(CultureInfo.InvariantCulture);
-                            if (page.Length < 1000) break;
+                            await PreloadMembersAsync(g.Id, ct).ConfigureAwait(false);
                         }
-                        _cache.SetMembers(g.Id, all);
+                        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                        {
+                            _logger.Log(LogLevel.Warning, $"Cache preload of the members of server {g.Id} failed: {LogText.Body(ex.Message)}");
+                        }
                     }
                 }
             }
         }
-        catch (Exception ex)
+        // A preload cut short by stopping isn't caught here: it ends quietly as tracked background work
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            _logger.Log(LogLevel.Error, $"Cache preload failed: {ex.Message}", ex);
+            _logger.Log(LogLevel.Error, $"Cache preload failed: {LogText.Body(ex.Message)}", ex);
+        }
+    }
+
+    /// <summary>
+    /// The nonce the library puts on its own member request number <paramref name="request"/> (see <see cref="AwaitMemberChunks"/>).
+    /// The request number is unique for the bot, so it names that one request. The nonce is "sdn-", 16 random hex digits
+    /// made once when the process starts, "-" and the request number: nobody who doesn't hold the library's own value (a hosted
+    /// client, say) can guess a nonce that ends a wait. At most 32 characters, Discord's limit ("Nonce can only be up to 32
+    /// bytes"; a longer one is ignored and its chunks carry no nonce): 4 + 16 + 1 + up to 11 for the number.
+    /// </summary>
+    internal static string MemberRequestNonce(int request) => MemberNoncePrefix + request.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>"sdn-" and the random part, made once. The random part is the library's own secret, so it isn't sent to anyone but Discord.</summary>
+    private static readonly string MemberNoncePrefix = SimpleDiscordNet.Hosting.ServerHosting.LibraryNoncePrefix + Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8)).ToLowerInvariant() + "-";
+
+    /// <summary>
+    /// Notes that the member chunks of a server are awaited, and returns the number of this request. A request made
+    /// while an older one still waits takes its place.
+    /// </summary>
+    internal int AwaitMemberChunks(ulong guildId)
+    {
+        int request = Interlocked.Increment(ref _memberChunkRequests);
+        _pendingMemberChunks[guildId] = request;
+        return request;
+    }
+
+    /// <summary>
+    /// Ends the wait for a request's chunks after 30 seconds of the bot's clock and fires GuildReady then. It ends only
+    /// that request: a later one for the same server (a new GUILD_CREATE) has its own timeout. Tracked, and ended by stopping.
+    /// </summary>
+    internal void StartMemberChunkTimeout(ulong guildId, int request)
+    {
+        TrackBackgroundTask(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(30), _time, StopToken).ConfigureAwait(false);
+            if (_pendingMemberChunks.TryRemove(new KeyValuePair<ulong, int>(guildId, request)))
+            {
+                _logger.Log(LogLevel.Warning, $"Timeout waiting for member chunks for guild {guildId}, firing GuildReady anyway");
+                if (_cache.TryGetGuild(guildId, out DiscordGuild guild))
+                {
+                    DiscordEvents.RaiseGuildReady(this, new GuildEvent { Guild = guild });
+                }
+            }
+        }, "member chunk timeout");
+    }
+
+    /// <summary>
+    /// Reads every member of one server, page by page, and adds the ones the cache doesn't have. The pages are a snapshot
+    /// that is out of date by the time the last one arrives, so the cache isn't replaced by it: a member that joined
+    /// meanwhile (a gateway event) stays, and one that left meanwhile isn't brought back.
+    /// </summary>
+    private async Task PreloadMembersAsync(ulong guildId, CancellationToken ct)
+    {
+        List<DiscordMember> all = new(1024);
+        string? after = null;
+        ulong cursor = 0;
+        _cache.BeginMemberLoad(guildId);
+        try
+        {
+            // Stops at a page that ends on the cursor it was asked with, and after MaxMemberPages pages
+            for (int pages = 0; pages < MaxMemberPages; pages++)
+            {
+                var page = (await ListGuildMembersAsync(guildId.ToString(CultureInfo.InvariantCulture), 1000, after, ct).ConfigureAwait(false)).ToArray();
+                if (page.Length == 0) break;
+                ulong last = page[^1].User.Id;
+                if (after is not null && last == cursor)
+                {
+                    _logger.Log(LogLevel.Warning, $"Reading the members of server {guildId} stopped: a page didn't move on from the one before.");
+                    break;
+                }
+                all.AddRange(page);
+                cursor = last;
+                after = last.ToString(CultureInfo.InvariantCulture);
+                if (page.Length < 1000) break;
+            }
+            _cache.MergeMembers(guildId, all);
+        }
+        finally
+        {
+            _cache.EndMemberLoad(guildId);
         }
     }
 
@@ -4559,7 +5895,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
     /// </summary>
     private async Task LoadCompleteGuildDataAsync(ulong guildId, DiscordChannel[]? guildCreateChannels, DiscordMember[]? guildCreateMembers, GatewayClient? gateway)
     {
-        await Task.Delay(100); // Small delay to let connection stabilize
+        await Task.Delay(100, StopToken).ConfigureAwait(false); // Small delay to let connection stabilize
 
         bool needsMembers = false;
         bool needsChannels = false;
@@ -4570,13 +5906,13 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             _logger.Log(LogLevel.Debug, $"Loading channels for guild {guildId} via REST");
             try
             {
-                var channels = await GetGuildChannelsAsync(guildId.ToString(CultureInfo.InvariantCulture), _cts.Token).ConfigureAwait(false);
-                _cache.SetChannels(guildId, channels);
+                // Stores them itself, when no event changed the server's channels during the read
+                await GetGuildChannelsAsync(guildId.ToString(CultureInfo.InvariantCulture), StopToken).ConfigureAwait(false);
                 needsChannels = true;
             }
             catch (Exception ex)
             {
-                _logger.Log(LogLevel.Warning, $"Failed to load channels for guild {guildId}: {ex.Message}");
+                _logger.Log(LogLevel.Warning, $"Failed to load channels for guild {guildId}: {LogText.Body(ex.Message)}");
             }
         }
 
@@ -4606,34 +5942,24 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
                 try
                 {
                     // Register that we're waiting for member chunks
-                    _pendingMemberChunks.TryAdd(guildId, 1);
+                    int request = AwaitMemberChunks(guildId);
                     if (gateway is null)
                     {
                         _logger.Log(LogLevel.Warning, $"Cannot request guild members for guild {guildId}: no gateway available");
                         _pendingMemberChunks.TryRemove(guildId, out _);
                         return;
                     }
-                    _stats.OnGatewaySend(guildId);
-                    await gateway.RequestGuildMembersAsync(guildId.ToString(CultureInfo.InvariantCulture));
+                    // Counted once it went out: a request the connection couldn't send isn't a send
+                    if (await gateway.RequestGuildMembersAsync(guildId.ToString(CultureInfo.InvariantCulture), MemberRequestNonce(request), StopToken).ConfigureAwait(false))
+                        _stats.OnGatewaySend(guildId);
                     needsMembers = true;
 
-                    // Set up a timeout to prevent waiting forever
-                    _ = Task.Run(async () =>
-                    {
-                        await Task.Delay(TimeSpan.FromSeconds(30));
-                        if (_pendingMemberChunks.TryRemove(guildId, out _))
-                        {
-                            _logger.Log(LogLevel.Warning, $"Timeout waiting for member chunks for guild {guildId}, firing GuildReady anyway");
-                            if (_cache.TryGetGuild(guildId, out DiscordGuild guild))
-                            {
-                                DiscordEvents.RaiseGuildReady(this, new GuildEvent { Guild = guild });
-                            }
-                        }
-                    });
+                    // Set up a timeout to prevent waiting forever; tracked, and ended by stopping
+                    StartMemberChunkTimeout(guildId, request);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    _logger.Log(LogLevel.Warning, $"Failed to request members for guild {guildId}: {ex.Message}");
+                    _logger.Log(LogLevel.Warning, $"Failed to request members for guild {guildId}: {LogText.Body(ex.Message)}");
                     _pendingMemberChunks.TryRemove(guildId, out _);
                 }
             }
@@ -4644,7 +5970,7 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         {
             if (_cache.TryGetGuild(guildId, out DiscordGuild guild))
             {
-                _logger.Log(LogLevel.Information, $"Guild {guild.Name} ({guildId}) is fully loaded");
+                _logger.Log(LogLevel.Information, $"Guild {LogText.Body(guild.Name)} ({guildId}) is fully loaded");
                 DiscordEvents.RaiseGuildReady(this, new GuildEvent { Guild = guild });
             }
         }
@@ -4652,10 +5978,10 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
         {
             // We loaded channels but don't need members (no GuildMembers intent)
             // Fire GuildReady after a small delay to ensure channels are cached
-            await Task.Delay(50);
+            await Task.Delay(50, StopToken).ConfigureAwait(false);
             if (_cache.TryGetGuild(guildId, out DiscordGuild guild))
             {
-                _logger.Log(LogLevel.Information, $"Guild {guild.Name} ({guildId}) is fully loaded");
+                _logger.Log(LogLevel.Information, $"Guild {LogText.Body(guild.Name)} ({guildId}) is fully loaded");
                 DiscordEvents.RaiseGuildReady(this, new GuildEvent { Guild = guild });
             }
         }

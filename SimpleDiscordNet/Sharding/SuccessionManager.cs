@@ -97,16 +97,18 @@ internal sealed class SuccessionManager
     }
 
     /// <summary>
-    /// Replaces the list, in the given positions' order. Entries without an ID or address are skipped.
+    /// Replaces the list, in the given positions' order. Entries whose ID or address <see cref="ClusterId"/> refuses
+    /// (missing, too long, with a control, space or invisible formatting character, or an address that isn't plain http
+    /// or https) are skipped, so a list from another node can't put such values in this node's log or probes.
     /// </summary>
     public void LoadFrom(IEnumerable<SuccessionEntry>? entries)
     {
         lock (_lock)
         {
             _entries.Clear();
-            foreach (SuccessionEntry entry in (entries ?? []).OrderBy(e => e.Position))
+            foreach (SuccessionEntry entry in (entries ?? []).Where(static e => e is not null).OrderBy(e => e.Position))
             {
-                if (string.IsNullOrEmpty(entry.ProcessId) || string.IsNullOrEmpty(entry.Url)) continue;
+                if (!ClusterId.IsValidId(entry.ProcessId) || !ClusterId.IsValidUrl(entry.Url)) continue;
                 if (_entries.Exists(e => e.ProcessId == entry.ProcessId)) continue;
                 _entries.Add(entry);
             }

@@ -15,7 +15,7 @@ internal sealed partial class GatewayClient
             if (!data.TryGetProperty("guild_id", out JsonElement gidProp)) return;
             evt?.Invoke(this, ParseChannel(data, gidProp.GetDiscordId()));
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitMemberEvent(JsonElement data, EventHandler<GatewayMemberEvent>? evt)
@@ -31,7 +31,7 @@ internal sealed partial class GatewayClient
             DiscordMember member = ParseMember(data, user, guild);
             evt?.Invoke(this, new GatewayMemberEvent { GuildId = guildId, Member = member });
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitMemberRemoveEvent(JsonElement data, EventHandler<GatewayMemberEvent>? evt)
@@ -46,7 +46,7 @@ internal sealed partial class GatewayClient
             DiscordMember member = new() { User = user, Guild = guild, Nick = null, Roles = [] };
             evt?.Invoke(this, new GatewayMemberEvent { GuildId = guildId, Member = member });
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitBanEvent(JsonElement data, EventHandler<GatewayUserEvent>? evt)
@@ -57,7 +57,7 @@ internal sealed partial class GatewayClient
             DiscordUser user = ParseUser(data.GetProperty("user"));
             evt?.Invoke(this, new GatewayUserEvent { GuildId = guildId, User = user });
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitRoleEvent(JsonElement data, EventHandler<GatewayRoleEvent>? evt)
@@ -73,7 +73,7 @@ internal sealed partial class GatewayClient
 
             evt?.Invoke(this, new GatewayRoleEvent { GuildId = guildId, Role = ParseRole(roleData, guild) });
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitRoleDeleteEvent(JsonElement data, EventHandler<GatewayRoleEvent>? evt)
@@ -95,7 +95,7 @@ internal sealed partial class GatewayClient
             };
             evt?.Invoke(this, new GatewayRoleEvent { GuildId = guildId, Role = role });
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitMessageUpdateEvent(JsonElement data, EventHandler<MessageUpdateEvent>? evt)
@@ -119,7 +119,7 @@ internal sealed partial class GatewayClient
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitMessageDeleteEvent(JsonElement data, EventHandler<MessageEvent>? evt)
@@ -138,7 +138,24 @@ internal sealed partial class GatewayClient
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
+    }
+
+    /// <summary>
+    /// MESSAGE_REACTION_REMOVE_ALL carries channel_id, message_id and an optional guild_id. It has no "id" (that is
+    /// the message delete event's field), so it has its own reader.
+    /// </summary>
+    private void TryEmitReactionRemoveAllEvent(JsonElement data, EventHandler<MessageEvent>? evt)
+    {
+        try
+        {
+            ulong channelId = data.GetProperty("channel_id").GetDiscordId();
+            ulong messageId = data.GetProperty("message_id").GetDiscordId();
+            ulong? guildId = data.TryGetProperty("guild_id", out JsonElement gid) ? gid.GetDiscordIdNullable() : null;
+
+            evt?.Invoke(this, new MessageEvent { MessageId = messageId, ChannelId = channelId, GuildId = guildId });
+        }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitMessageDeleteBulkEvent(JsonElement data, EventHandler<MessageEvent>? evt)
@@ -163,7 +180,7 @@ internal sealed partial class GatewayClient
                 }
             }
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitReactionEvent(JsonElement data, EventHandler<ReactionEvent>? evt)
@@ -191,7 +208,7 @@ internal sealed partial class GatewayClient
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitReactionRemoveEmojiEvent(JsonElement data, EventHandler<ReactionEvent>? evt)
@@ -218,7 +235,7 @@ internal sealed partial class GatewayClient
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     // New event emission methods for missing events
@@ -228,10 +245,10 @@ internal sealed partial class GatewayClient
         {
             ulong guildId = data.GetProperty("guild_id").GetDiscordId();
             ulong ruleId = data.GetProperty("id").GetDiscordId();
-            AutoModerationRuleCreatedEvent e = new() { GuildId = guildId, RuleId = ruleId, Rule = null };
+            AutoModerationRuleCreatedEvent e = new() { GuildId = guildId, RuleId = ruleId, Rule = ParseAutoModerationRule(data) };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitAutoModerationRuleUpdatedEvent(JsonElement data, EventHandler<AutoModerationRuleUpdatedEvent>? evt)
@@ -240,10 +257,10 @@ internal sealed partial class GatewayClient
         {
             ulong guildId = data.GetProperty("guild_id").GetDiscordId();
             ulong ruleId = data.GetProperty("id").GetDiscordId();
-            AutoModerationRuleUpdatedEvent e = new() { GuildId = guildId, RuleId = ruleId, Rule = null };
+            AutoModerationRuleUpdatedEvent e = new() { GuildId = guildId, RuleId = ruleId, Rule = ParseAutoModerationRule(data) };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitAutoModerationRuleDeletedEvent(JsonElement data, EventHandler<AutoModerationRuleDeletedEvent>? evt)
@@ -252,10 +269,20 @@ internal sealed partial class GatewayClient
         {
             ulong guildId = data.GetProperty("guild_id").GetDiscordId();
             ulong ruleId = data.GetProperty("id").GetDiscordId();
-            AutoModerationRuleDeletedEvent e = new() { GuildId = guildId, RuleId = ruleId, Rule = null };
+            AutoModerationRuleDeletedEvent e = new() { GuildId = guildId, RuleId = ruleId, Rule = ParseAutoModerationRule(data) };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
+    }
+
+    /// <summary>
+    /// The rule of an AUTO_MODERATION_RULE_* dispatch (the payload is the rule itself). Null when it can't be read as one:
+    /// the event still goes out with its guild and rule IDs.
+    /// </summary>
+    private DiscordAutoModerationRule? ParseAutoModerationRule(JsonElement data)
+    {
+        try { return data.Deserialize<DiscordAutoModerationRule>(json); }
+        catch (JsonException) { return null; }
     }
 
     private void TryEmitAutoModerationActionExecutionEvent(JsonElement data, EventHandler<AutoModerationActionExecutionEvent>? evt)
@@ -265,8 +292,9 @@ internal sealed partial class GatewayClient
             ulong guildId = data.GetProperty("guild_id").GetDiscordId();
             ulong ruleId = data.GetProperty("rule_id").GetDiscordId();
             ulong userId = data.GetProperty("user_id").GetDiscordId();
-            ulong channelId = data.GetProperty("channel_id").GetDiscordId();
-            ulong? messageId = data.TryGetProperty("message_id", out JsonElement m) ? m.GetDiscordIdNullable() : null;
+            // channel_id, message_id and alert_system_message_id are optional (a rule that isn't about a message has no channel)
+            ulong? channelId = GetIdOrNull(data, "channel_id");
+            ulong? messageId = GetIdOrNull(data, "message_id");
             AutoModerationActionExecutionEvent e = new()
             {
                 GuildId = guildId,
@@ -274,11 +302,29 @@ internal sealed partial class GatewayClient
                 UserId = userId,
                 ChannelId = channelId,
                 MessageId = messageId,
-                Action = null
+                Action = data.TryGetProperty("action", out JsonElement action) && action.ValueKind == JsonValueKind.Object ? ParseAutoModerationAction(action) : null,
+                RuleTriggerType = GetIntOrNull(data, "rule_trigger_type"),
+                AlertSystemMessageId = GetIdOrNull(data, "alert_system_message_id"),
+                Content = GetStringOrNull(data, "content"),
+                MatchedKeyword = GetStringOrNull(data, "matched_keyword"),
+                MatchedContent = GetStringOrNull(data, "matched_content")
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
+    }
+
+    private static AutoModerationAction ParseAutoModerationAction(JsonElement action)
+    {
+        JsonElement metadata = action.TryGetProperty("metadata", out JsonElement m) && m.ValueKind == JsonValueKind.Object ? m : default;
+        bool hasMetadata = metadata.ValueKind == JsonValueKind.Object;
+        return new AutoModerationAction
+        {
+            Type = action.GetProperty("type").GetInt32(),
+            ChannelId = hasMetadata ? GetIdOrNull(metadata, "channel_id") : null,
+            DurationSeconds = hasMetadata ? GetIntOrNull(metadata, "duration_seconds") : null,
+            CustomMessage = hasMetadata ? GetStringOrNull(metadata, "custom_message") : null
+        };
     }
 
     private void TryEmitStageInstanceCreatedEvent(JsonElement data, EventHandler<StageInstanceCreatedEvent>? evt)
@@ -293,7 +339,7 @@ internal sealed partial class GatewayClient
             StageInstanceCreatedEvent e = new() { GuildId = guildId, StageInstanceId = stageInstanceId, ChannelId = channelId, Topic = topic, PrivacyLevel = privacyLevel };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitStageInstanceUpdatedEvent(JsonElement data, EventHandler<StageInstanceUpdatedEvent>? evt)
@@ -308,7 +354,7 @@ internal sealed partial class GatewayClient
             StageInstanceUpdatedEvent e = new() { GuildId = guildId, StageInstanceId = stageInstanceId, ChannelId = channelId, Topic = topic, PrivacyLevel = privacyLevel };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitStageInstanceDeletedEvent(JsonElement data, EventHandler<StageInstanceDeletedEvent>? evt)
@@ -323,7 +369,7 @@ internal sealed partial class GatewayClient
             StageInstanceDeletedEvent e = new() { GuildId = guildId, StageInstanceId = stageInstanceId, ChannelId = channelId, Topic = topic, PrivacyLevel = privacyLevel };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitGuildScheduledEventCreatedEvent(JsonElement data, EventHandler<GuildScheduledEventCreatedEvent>? evt)
@@ -350,7 +396,7 @@ internal sealed partial class GatewayClient
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitGuildScheduledEventUpdatedEvent(JsonElement data, EventHandler<GuildScheduledEventUpdatedEvent>? evt)
@@ -377,7 +423,7 @@ internal sealed partial class GatewayClient
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitGuildScheduledEventDeletedEvent(JsonElement data, EventHandler<GuildScheduledEventDeletedEvent>? evt)
@@ -399,7 +445,7 @@ internal sealed partial class GatewayClient
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitGuildScheduledEventUserAddedEvent(JsonElement data, EventHandler<GuildScheduledEventUserAddedEvent>? evt)
@@ -412,7 +458,7 @@ internal sealed partial class GatewayClient
             GuildScheduledEventUserAddedEvent e = new() { GuildId = guildId, EventId = eventId, UserId = userId };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitGuildScheduledEventUserRemovedEvent(JsonElement data, EventHandler<GuildScheduledEventUserRemovedEvent>? evt)
@@ -425,7 +471,7 @@ internal sealed partial class GatewayClient
             GuildScheduledEventUserRemovedEvent e = new() { GuildId = guildId, EventId = eventId, UserId = userId };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitIntegrationCreatedEvent(JsonElement data, EventHandler<IntegrationCreatedEvent>? evt)
@@ -440,7 +486,7 @@ internal sealed partial class GatewayClient
             IntegrationCreatedEvent e = new() { GuildId = guildId, IntegrationId = integrationId, Name = name, Type = type, Enabled = enabled };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitIntegrationUpdatedEvent(JsonElement data, EventHandler<IntegrationUpdatedEvent>? evt)
@@ -455,7 +501,7 @@ internal sealed partial class GatewayClient
             IntegrationUpdatedEvent e = new() { GuildId = guildId, IntegrationId = integrationId, Name = name, Type = type, Enabled = enabled };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitIntegrationDeletedEvent(JsonElement data, EventHandler<IntegrationDeletedEvent>? evt)
@@ -468,7 +514,7 @@ internal sealed partial class GatewayClient
             IntegrationDeletedEvent e = new() { GuildId = guildId, IntegrationId = integrationId, ApplicationId = applicationId };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitVoiceServerUpdateEvent(JsonElement data, EventHandler<VoiceServerUpdateEvent>? evt)
@@ -481,7 +527,7 @@ internal sealed partial class GatewayClient
             VoiceServerUpdateEvent ev = new() { GuildId = guildId, Token = token, Endpoint = endpoint };
             evt?.Invoke(this, ev);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitGuildJoinRequestCreatedEvent(JsonElement data, EventHandler<GuildJoinRequestCreatedEvent>? evt)
@@ -494,7 +540,7 @@ internal sealed partial class GatewayClient
             GuildJoinRequestCreatedEvent e = new() { GuildId = guildId, UserId = userId, Status = status };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitGuildJoinRequestUpdatedEvent(JsonElement data, EventHandler<GuildJoinRequestUpdatedEvent>? evt)
@@ -507,7 +553,7 @@ internal sealed partial class GatewayClient
             GuildJoinRequestUpdatedEvent e = new() { GuildId = guildId, UserId = userId, Status = status };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitGuildJoinRequestDeletedEvent(JsonElement data, EventHandler<GuildJoinRequestDeletedEvent>? evt)
@@ -519,7 +565,7 @@ internal sealed partial class GatewayClient
             GuildJoinRequestDeletedEvent e = new() { GuildId = guildId, UserId = userId };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitPollVoteAddedEvent(JsonElement data, EventHandler<PollVoteAddedEvent>? evt)
@@ -534,7 +580,7 @@ internal sealed partial class GatewayClient
             PollVoteAddedEvent e = new() { GuildId = guildId, UserId = userId, ChannelId = channelId, MessageId = messageId, AnswerId = answerId };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitPollVoteRemovedEvent(JsonElement data, EventHandler<PollVoteRemovedEvent>? evt)
@@ -549,7 +595,7 @@ internal sealed partial class GatewayClient
             PollVoteRemovedEvent e = new() { GuildId = guildId, UserId = userId, ChannelId = channelId, MessageId = messageId, AnswerId = answerId };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitVoiceStateUpdateEvent(JsonElement data, EventHandler<VoiceStateUpdateEvent>? evt)
@@ -583,7 +629,7 @@ internal sealed partial class GatewayClient
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitPresenceUpdateEvent(JsonElement data, EventHandler<PresenceUpdateEvent>? evt)
@@ -607,19 +653,16 @@ internal sealed partial class GatewayClient
                 }
             }
 
-            DateTimeOffset? since = data.TryGetProperty("since", out JsonElement s) && s.ValueKind == JsonValueKind.Number ? DateTimeOffset.FromUnixTimeMilliseconds(s.GetInt64()) : null;
-
             PresenceUpdateEvent e = new()
             {
                 GuildId = guildId,
                 User = user,
                 Status = status,
-                Activities = activities.ToArray(),
-                Since = since
+                Activities = activities.ToArray()
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitTypingStartEvent(JsonElement data, EventHandler<TypingStartEvent>? evt)
@@ -651,7 +694,7 @@ internal sealed partial class GatewayClient
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitWebhooksUpdateEvent(JsonElement data, EventHandler<WebhooksUpdateEvent>? evt)
@@ -663,7 +706,7 @@ internal sealed partial class GatewayClient
             WebhooksUpdateEvent e = new() { GuildId = guildId, ChannelId = channelId };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitInviteCreateEvent(JsonElement data, EventHandler<InviteCreateEvent>? evt)
@@ -694,7 +737,7 @@ internal sealed partial class GatewayClient
             };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitInviteDeleteEvent(JsonElement data, EventHandler<InviteDeleteEvent>? evt)
@@ -707,7 +750,7 @@ internal sealed partial class GatewayClient
             InviteDeleteEvent e = new() { ChannelId = channelId, GuildId = guildId, Code = code };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitGuildIntegrationsUpdateEvent(JsonElement data, EventHandler<GuildIntegrationsUpdateEvent>? evt)
@@ -718,6 +761,6 @@ internal sealed partial class GatewayClient
             GuildIntegrationsUpdateEvent e = new() { GuildId = guildId };
             evt?.Invoke(this, e);
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 }

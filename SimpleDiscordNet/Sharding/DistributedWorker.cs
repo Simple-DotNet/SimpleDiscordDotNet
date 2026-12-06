@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Net;
-using System.Text.Json;
 using SimpleDiscordNet.Logging;
 using SimpleDiscordNet.Sharding.Models;
 
@@ -15,10 +14,15 @@ namespace SimpleDiscordNet.Sharding;
 /// it stops all its shards, because the coordinator may already be giving them to someone else.
 /// After <see cref="ClusterTimings.SearchAfter"/> without one it looks for the current coordinator among
 /// the cluster's members. If there is none, and it is the first reachable worker in succession order and can
-/// reach more than half of the members, it starts a temporary coordinator itself.
-/// Example: var worker = new DistributedWorker(token, intents, json, logger, processId, workerUrl, coordinatorUrl);
+/// reach more than half of the members, it starts a temporary coordinator itself. "Half" counts the known members, or the
+/// coordinator's minimum cluster size (see <see cref="CoordinatorSetup.MinimumClusterSize"/>) when that is larger.
+/// Each heartbeat and unregister carries a random ID for this worker object and a sequence number that goes up with every
+/// message, so the coordinator can tell a message held back on the way from a newer one. Each heartbeat also sends back
+/// the token of the latest reply, so the coordinator measures when it last heard from this worker on its own clock.
+/// Before each fresh login of one of its shards it asks the coordinator for a permit (see <see cref="IdentifyPermit"/>).
+/// Example: var worker = new DistributedWorker(DeriveSecret(token), logger, processId, workerUrl, coordinatorUrl, shardManager, ownsHost: true, ClusterTimings.Default);
 /// </summary>
-internal sealed class DistributedWorker : IDisposable
+internal sealed partial class DistributedWorker : IDisposable
 {
     private readonly string _processId;
     private readonly string _workerUrl;
@@ -36,6 +40,16 @@ internal sealed class DistributedWorker : IDisposable
     private readonly SemaphoreSlim _coordinatorLock = new(1, 1);
 
     private volatile string _coordinatorUrl;
+    private readonly string _instance = ClusterId.NewInstance(); // this process, so the coordinator can order its messages
+    private readonly TimeProvider _time; // the wall clock and the monotonic clock behind StartedAt
+    private readonly long _startTimestamp; // _time's timestamp when this process started
+    private long _sequence; // goes up with every heartbeat and unregister
+    private volatile EchoSource? _echoFrom; // the latest reply's token, coordinator and term, sent back in the next heartbeat; null before any
+
+    /// <summary>The token of a reply, with the coordinator and term that sent it.</summary>
+    private sealed record EchoSource(long Token, string? Coordinator, long Term);
+    private volatile int _minimumClusterSize; // from the coordinator's replies
+    private volatile int _nextHeartbeatMs; // a sooner next heartbeat the last reply asked for; 0 for the usual interval
     private long _term;
     private volatile int _totalShards;
     private volatile int _maxConcurrency = 1;
@@ -52,34 +66,52 @@ internal sealed class DistributedWorker : IDisposable
     private long _lastCpuTime;
     private long _lastWallTime;
 
-    public DistributedWorker(
-        ProtectedToken token,
-        DiscordIntents intents,
-        JsonSerializerOptions json,
-        NativeLogger logger,
-        string processId,
-        string workerUrl,
-        string coordinatorUrl,
-        Action<string>? gatewayDebugLog = null)
-        : this(ClusterAuth.DeriveSecret(token.Reveal()), logger, processId, workerUrl, coordinatorUrl,
-               new ShardManager(token, intents, json, logger, gatewayDebugLog), ownsHost: true, ClusterTimings.Default)
-    {
-    }
-
+    /// <exception cref="ArgumentException">
+    /// The worker ID is the original coordinator's (<see cref="ShardCoordinator.OriginalCoordinatorId"/>), is empty or
+    /// longer than <see cref="ClusterId.MaxIdLength"/>, or has a space, a control character or an invisible formatting
+    /// character; or the listen address doesn't give a callable http address.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">maxShards (the most shards this worker takes, see <see cref="MaxShards"/>; null for no limit) is 0 or less.</exception>
+    /// <remarks>When it throws, a host it was given to own (<paramref name="ownsHost"/>) is disposed, as nothing else would.</remarks>
+    /// <param name="time">The clocks behind <see cref="StartedAt"/>; null for the system's. Tests give their own.</param>
     internal DistributedWorker(string clusterSecret, NativeLogger logger, string processId, string workerUrl, string coordinatorUrl,
-        IShardHost host, bool ownsHost, ClusterTimings timings)
+        IShardHost host, bool ownsHost, ClusterTimings timings, int? maxShards = null, TimeProvider? time = null)
     {
-        timings.Validate();
-        _processId = processId;
-        _workerUrl = ShardUrl.ToAdvertised(workerUrl);
-        _originalUrl = ShardUrl.Normalize(coordinatorUrl);
-        _coordinatorUrl = _originalUrl;
-        _logger = logger;
-        _client = new ShardHttpClient(clusterSecret);
-        _server = new ShardHttpServer(workerUrl, clusterSecret, logger);
+        _time = time ?? TimeProvider.System;
+        _startTimestamp = _time.GetTimestamp();
         _host = host;
         _ownsHost = ownsHost;
-        _timings = timings;
+        ShardHttpClient? client = null;
+        try
+        {
+            timings.Validate();
+            if (maxShards is <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxShards), maxShards, "A worker's shard limit must be at least 1, or null for no limit.");
+            _maxShards = maxShards;
+            if (!ClusterId.IsValidId(processId))
+                throw new ArgumentException($"A worker ID must be 1 to {ClusterId.MaxIdLength} characters with no spaces, control characters or invisible formatting characters.", nameof(processId));
+            if (string.Equals(processId, ShardCoordinator.OriginalCoordinatorId, StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException($"'{ShardCoordinator.OriginalCoordinatorId}' is the original coordinator's ID; give the worker another one.", nameof(processId));
+            _processId = processId;
+            _workerUrl = ShardUrl.ToAdvertised(workerUrl);
+            if (!ClusterId.IsValidUrl(_workerUrl))
+                throw new ArgumentException($"The listen address '{workerUrl}' doesn't give an address other machines can call (it became '{_workerUrl}').", nameof(workerUrl));
+            _originalUrl = ShardUrl.Normalize(coordinatorUrl);
+            _coordinatorUrl = _originalUrl;
+            _logger = logger;
+            _timings = timings;
+            client = new ShardHttpClient(clusterSecret);
+            _server = new ShardHttpServer(workerUrl, clusterSecret, logger);
+            _client = client;
+            IdentifyPermit = new PermitGate(this);
+            if (host is ShardManager manager) manager.Permit = IdentifyPermit;
+        }
+        catch
+        {
+            client?.Dispose();
+            if (ownsHost && host is IDisposable disposable) disposable.Dispose();
+            throw;
+        }
     }
 
     /// <summary>The shards running on this worker. Null when the worker was built with another shard host (tests).</summary>
@@ -87,15 +119,71 @@ internal sealed class DistributedWorker : IDisposable
 
     public string ProcessId => _processId;
 
+    /// <summary>
+    /// When this process started, in Unix milliseconds: the wall clock now minus the monotonic time since it started, so
+    /// it follows the wall clock when that is corrected (a clock set wrong at boot and stepped later) instead of keeping
+    /// the reading taken at construction, which would then lie ahead of the coordinator's clock and be refused. The
+    /// coordinator orders two processes with one worker ID by it. Never later than now.
+    /// </summary>
+    internal long StartedAt => Math.Max(1, _time.GetUtcNow().ToUnixTimeMilliseconds() - (long)_time.GetElapsedTime(_startTimestamp).TotalMilliseconds);
+
     /// <summary>The coordinator this worker currently reports to.</summary>
     public string CoordinatorUrl => _coordinatorUrl;
+
+    private readonly int? _maxShards;
+
+    /// <summary>
+    /// The most shards the coordinator gives this worker, or null (the default) for no limit. Sent in every heartbeat; the
+    /// coordinator's assigner and load balancer never give this worker more. Shards no worker has room for don't run, so
+    /// the workers' limits together must cover the shard count.
+    /// </summary>
+    internal int? MaxShards => _maxShards;
 
     /// <summary>The temporary coordinator this worker runs, if it took over.</summary>
     internal ShardCoordinator? HostedCoordinator => _hosted;
 
     /// <summary>
+    /// Called with the part (0 to 1) of Discord's global REST limit this process may use, when it changes: the share a
+    /// granted heartbeat reply gives, and 1 once no coordinator has renewed the lease for <see cref="ClusterTimings.Lease"/>,
+    /// because this process then runs no shards and may be the only one left. Not called before the first granted reply.
+    /// Called on the worker's background loops; an exception it throws is logged.
+    /// </summary>
+    internal Action<double>? GlobalShareChanged { get; set; }
+
+    private double _globalShare = -1; // the last share passed to GlobalShareChanged; -1 before any; under _globalShareLock
+    private readonly object _globalShareLock = new();
+
+    /// <summary>
+    /// Applies a share. The heartbeat loop and the lease guard both call this; one lock covers recording the share and
+    /// applying it, so the share applied last is always the one recorded last. A share of 0 or less (or not a number) is
+    /// ignored: every process keeps some part of the limit.
+    /// </summary>
+    private void SetGlobalShare(double share)
+    {
+        if (!(share > 0)) return;
+        share = Math.Min(share, 1);
+        lock (_globalShareLock)
+        {
+            if (Math.Abs(_globalShare - share) < 0.00005) return;
+            _globalShare = share;
+            if (GlobalShareChanged is not { } changed) return;
+            try
+            {
+                changed(share);
+            }
+            catch (Exception ex)
+            {
+                _logger.Log(LogLevel.Error, $"Worker {_processId}: applying its share of the global REST limit failed: {ex.Message}", ex);
+            }
+        }
+    }
+
+    /// <summary>
     /// Starts the worker: answers health checks, then reports to the coordinator. If the coordinator
     /// isn't reachable yet the worker keeps trying in the background, and runs no shards until it is.
+    /// A start that fails (the port can't be bound, or <paramref name="ct"/> is cancelled during the first heartbeat) can
+    /// be tried again. The lease guard runs from before the first heartbeat, so a shard that heartbeat started is still
+    /// stopped when its lease runs out, even if the start then failed.
     /// Example: await worker.StartAsync(ct);
     /// </summary>
     public async Task StartAsync(CancellationToken ct = default)
@@ -103,32 +191,72 @@ internal sealed class DistributedWorker : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _stopped) == 1, this);
         if (Interlocked.Exchange(ref _started, 1) == 1) return;
 
-        _server.Map("GET", "/health", HandleHealthAsync);
-        _server.Start();
+        try
+        {
+            if (!_serverStarted)
+            {
+                // The port is in use or can't be bound: this throws, and the start can be tried again
+                _server.Map("GET", "/health", HandleHealthAsync);
+                _server.Start();
+                _serverStarted = true;
+            }
+            _leaseLoop ??= Task.Run(() => RunLeaseGuardAsync(_cts.Token));
 
-        if (await HeartbeatOnceAsync(ct).ConfigureAwait(false) == HeartbeatResult.Failed)
-            _logger.Log(LogLevel.Warning, $"Worker {_processId}: coordinator at {_coordinatorUrl} not reachable yet, retrying in the background");
+            HeartbeatResult first = await HeartbeatOnceAsync(ct).ConfigureAwait(false);
+            if (first == HeartbeatResult.Failed)
+                _logger.Log(LogLevel.Warning, $"Worker {_processId}: coordinator at {_coordinatorUrl} not reachable yet, retrying in the background");
 
-        _heartbeatLoop = Task.Run(() => RunHeartbeatLoopAsync(_cts.Token));
-        _leaseLoop = Task.Run(() => RunLeaseGuardAsync(_cts.Token));
+            _heartbeatLoop = Task.Run(() => RunHeartbeatLoopAsync(first == HeartbeatResult.EchoRequested, _cts.Token));
+        }
+        catch
+        {
+            Volatile.Write(ref _started, 0);
+            throw;
+        }
         _logger.Log(LogLevel.Information, $"DistributedWorker {_processId} started on {_workerUrl}");
     }
 
-    private async Task RunHeartbeatLoopAsync(CancellationToken ct)
+    private bool _serverStarted; // set by StartAsync only, which runs one at a time (see _started)
+
+    /// <param name="echoFirst">The first heartbeat's reply asked for an echo: send it before anything else.</param>
+    private async Task RunHeartbeatLoopAsync(bool echoFirst, CancellationToken ct)
     {
+        // A coordinator that answered without granting the lease, and asked for the next heartbeat soon because it waits
+        // for an echo (this worker's or another's), is asked again soon without a search first: it is there, and a search
+        // can take a whole call's timeout when a member doesn't answer. At most MaxEchoRounds in a row, so a coordinator
+        // that keeps asking can't keep this worker from searching.
+        int echoRounds = echoFirst ? 1 : 0;
+        if (echoFirst)
+        {
+            try { await DelayForEchoAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+        }
         while (!ct.IsCancellationRequested)
         {
             try
             {
                 await RetireHostedCoordinatorIfDoneAsync().ConfigureAwait(false);
 
-                if (NeedsSearch() && Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastSearch)) >= _timings.SearchInterval)
+                if (echoRounds == 0 && NeedsSearch() && Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastSearch)) >= _timings.SearchInterval)
                     await SearchForCoordinatorAsync(ct).ConfigureAwait(false);
 
-                // A coordinator that moved is asked again at once, at its new address
-                if (await HeartbeatOnceAsync(ct).ConfigureAwait(false) == HeartbeatResult.Redirected) continue;
+                HeartbeatResult result = await HeartbeatOnceAsync(ct).ConfigureAwait(false);
 
-                await Task.Delay(NeedsSearch() ? _timings.SearchInterval : _timings.HeartbeatInterval, ct).ConfigureAwait(false);
+                // A coordinator that moved is asked again at once, at its new address
+                if (result == HeartbeatResult.Redirected)
+                {
+                    echoRounds = 0;
+                    continue;
+                }
+                if (result == HeartbeatResult.EchoRequested && echoRounds < MaxEchoRounds)
+                {
+                    echoRounds++;
+                    await DelayForEchoAsync(ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                echoRounds = 0;
+                await Task.Delay(NextDelay(), ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -143,7 +271,34 @@ internal sealed class DistributedWorker : IDisposable
         }
     }
 
-    private enum HeartbeatResult { Failed, Answered, Redirected }
+    /// <summary>
+    /// Failed: no usable reply. Answered: a reply was applied. Redirected: the coordinator moved. EchoRequested: a reply
+    /// that didn't grant the lease asked for the next heartbeat soon: the coordinator counts this worker, or another
+    /// worker it needs for its majority, once an echo arrives.
+    /// </summary>
+    private enum HeartbeatResult { Failed, Answered, Redirected, EchoRequested }
+
+    /// <summary>Heartbeats in a row sent soon after a reply that asked for it, without a search between them.</summary>
+    private const int MaxEchoRounds = 3;
+
+    private Task DelayForEchoAsync(CancellationToken ct)
+        => Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(_nextHeartbeatMs, MinHeartbeatMs, Math.Max(MinHeartbeatMs, (int)_timings.HeartbeatInterval.TotalMilliseconds))), ct);
+
+    /// <summary>
+    /// How long until the next heartbeat: the search interval while searching, otherwise the heartbeat interval, or
+    /// sooner when the last reply asked for it (never sooner than 50 ms): a shard waits only for the login spacing, or
+    /// the coordinator doesn't count this worker toward its majority until it echoes the reply's token.
+    /// </summary>
+    private TimeSpan NextDelay()
+    {
+        if (NeedsSearch()) return _timings.SearchInterval;
+        int hint = _nextHeartbeatMs;
+        if (hint <= 0) return _timings.HeartbeatInterval;
+        TimeSpan sooner = TimeSpan.FromMilliseconds(Math.Max(hint, MinHeartbeatMs));
+        return sooner < _timings.HeartbeatInterval ? sooner : _timings.HeartbeatInterval;
+    }
+
+    private const int MinHeartbeatMs = 50;
 
     /// <summary>
     /// True when the lease hasn't been renewed for <see cref="ClusterTimings.SearchAfter"/>, and the worker
@@ -161,15 +316,22 @@ internal sealed class DistributedWorker : IDisposable
     private async Task<HeartbeatResult> HeartbeatOnceAsync(CancellationToken ct)
     {
         string coordinatorUrl = _coordinatorUrl;
+        EchoSource? echoFrom = _echoFrom;
         WorkerHeartbeat heartbeat = new(
             ProcessId: _processId,
             ListenUrl: _workerUrl,
             Term: Interlocked.Read(ref _term),
-            MaxShards: null,
+            MaxShards: _maxShards,
             RunningShards: _host.GetShardIds().Order().ToList(),
             TotalShards: _totalShards,
             KnownMembers: _members.GetAll(),
-            Metrics: CollectMetrics());
+            Metrics: CollectMetrics(),
+            Instance: _instance,
+            Sequence: Interlocked.Increment(ref _sequence),
+            StartedAt: StartedAt,
+            Echo: echoFrom?.Token,
+            EchoCoordinator: echoFrom?.Coordinator,
+            EchoTerm: echoFrom?.Term);
 
         long sentAt = Stopwatch.GetTimestamp();
         HeartbeatReply? reply;
@@ -179,21 +341,31 @@ internal sealed class DistributedWorker : IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            _nextHeartbeatMs = 0;
             if (!_reportedOutage)
             {
                 _reportedOutage = true;
-                string reason = ex is ClusterHttpException { StatusCode: HttpStatusCode.Conflict } ? "it is out of date" : ex.Message;
+                // A 409 is the coordinator saying this process is out of date; the reason it gave (a newer process with this
+                // ID, a newer coordinator, a start time before the live process's) comes with it
+                string reason = ex is ClusterHttpException { StatusCode: HttpStatusCode.Conflict } conflict
+                    ? (conflict.Detail is { Length: > 0 } detail ? $"it is out of date: {detail}" : "it is out of date")
+                    : ex.Message;
                 _logger.Log(LogLevel.Warning, $"Worker {_processId}: heartbeat to {coordinatorUrl} failed ({reason})");
             }
             return HeartbeatResult.Failed;
         }
+        _nextHeartbeatMs = 0;
         if (reply is null) return HeartbeatResult.Failed;
 
         if (!string.IsNullOrEmpty(reply.MovedTo))
         {
+            if (!ClusterId.IsValidUrl(reply.MovedTo)) return HeartbeatResult.Failed;
             string movedTo = ShardUrl.Normalize(reply.MovedTo);
             if (string.Equals(movedTo, coordinatorUrl, StringComparison.OrdinalIgnoreCase)) return HeartbeatResult.Failed;
             _coordinatorUrl = movedTo;
+            // The coordinator this worker followed hands over to the one it points to, whose term may be lower (an original
+            // that never restarted, when the handoff didn't reach it): this worker follows whatever term that one has
+            Interlocked.Exchange(ref _term, 0);
             _logger.Log(LogLevel.Information, $"Worker {_processId}: coordinator moved to {movedTo}");
             return HeartbeatResult.Redirected;
         }
@@ -203,14 +375,22 @@ internal sealed class DistributedWorker : IDisposable
 
         Interlocked.Exchange(ref _term, reply.Term);
         _members.LoadFrom(reply.Members);
-        if (!reply.LeaseGranted) return HeartbeatResult.Answered;
+        _minimumClusterSize = Math.Max(0, reply.MinimumClusterSize);
+        // Sent back in the next heartbeat, which the coordinator then counts as heard from when it made this reply.
+        // A reply that isn't granted asks for it too: the coordinator needs the echo before it counts this worker.
+        // The coordinator and term go with it, so a coordinator can tell a worker that comes from another one
+        if (reply.Token is long token and not 0) _echoFrom = new EchoSource(token, reply.CoordinatorId, reply.Term);
+        _nextHeartbeatMs = reply.NextHeartbeatMs is int hint && hint > 0 ? hint : 0;
+        if (!reply.LeaseGranted) return _nextHeartbeatMs > 0 && reply.Token is not null ? HeartbeatResult.EchoRequested : HeartbeatResult.Answered;
 
         _reportedNoTakeover = false;
         if (_reportedOutage)
         {
             _reportedOutage = false;
-            _logger.Log(LogLevel.Information, $"Worker {_processId}: coordinator {reply.CoordinatorId} at {coordinatorUrl} is answering again");
+            string coordinator = ClusterId.IsValidId(reply.CoordinatorId) ? reply.CoordinatorId : "(unnamed)";
+            _logger.Log(LogLevel.Information, $"Worker {_processId}: coordinator {coordinator} at {coordinatorUrl} is answering again");
         }
+        if (reply.GlobalShare is double share && double.IsFinite(share)) SetGlobalShare(share);
         Interlocked.Exchange(ref _lastAccepted, sentAt);
         await ApplyAsync(reply, ct).ConfigureAwait(false);
         return HeartbeatResult.Answered;
@@ -303,30 +483,24 @@ internal sealed class DistributedWorker : IDisposable
     /// <summary>
     /// Stops every shard once the lease runs out. By the time the coordinator gives them to another worker,
     /// they have stopped here, even if this worker is only cut off and still connected to Discord.
+    /// A check that throws (the shard host failing to list or stop its shards) is logged and the guard checks again at the
+    /// next tick: it ends only when <paramref name="ct"/> is cancelled, as a guard that ended quietly would leave shards
+    /// running past their lease.
     /// </summary>
-    private async Task RunLeaseGuardAsync(CancellationToken ct)
+    internal async Task RunLeaseGuardAsync(CancellationToken ct)
     {
-        TimeSpan interval = TimeSpan.FromTicks(Math.Clamp(_timings.Lease.Ticks / 30, TimeSpan.TicksPerMillisecond * 10, TimeSpan.TicksPerSecond));
-        using PeriodicTimer timer = new(interval);
+        using PeriodicTimer timer = new(ClusterTimings.LeaseGuardInterval(_timings.Lease));
         try
         {
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
-                if (LeaseIsCurrent() || _host.GetShardIds().Length == 0) continue;
-
-                await _shardLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (LeaseIsCurrent()) continue;
-                    int[] running = _host.GetShardIds();
-                    if (running.Length == 0) continue;
-
-                    _logger.Log(LogLevel.Error, $"Worker {_processId}: no coordinator has renewed the lease in {_timings.Lease.TotalSeconds:F0}s, stopping shards [{string.Join(", ", running.Order())}] so none can run twice");
-                    await StopAllShardsAsync().ConfigureAwait(false);
+                    await CheckLeaseOnceAsync(ct).ConfigureAwait(false);
                 }
-                finally
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
-                    _shardLock.Release();
+                    _logger.Log(LogLevel.Error, $"Worker {_processId}: checking the lease failed, trying again at the next check: {ex.Message}", ex);
                 }
             }
         }
@@ -336,9 +510,33 @@ internal sealed class DistributedWorker : IDisposable
         }
     }
 
+    /// <summary>One check of <see cref="RunLeaseGuardAsync"/>: stops the shards when the lease is over.</summary>
+    private async Task CheckLeaseOnceAsync(CancellationToken ct)
+    {
+        if (LeaseIsCurrent()) return;
+        if (Interlocked.Read(ref _lastAccepted) != 0) SetGlobalShare(1.0);
+        if (_host.GetShardIds().Length == 0) return;
+
+        await _shardLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (LeaseIsCurrent()) return;
+            int[] running = _host.GetShardIds();
+            if (running.Length == 0) return;
+
+            _logger.Log(LogLevel.Error, $"Worker {_processId}: no coordinator has renewed the lease in {_timings.Lease.TotalSeconds:F0}s, stopping shards [{string.Join(", ", running.Order())}] so none can run twice");
+            await StopAllShardsAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _shardLock.Release();
+        }
+    }
+
     /// <summary>
     /// Asks the original coordinator and every known member who is coordinating. Follows the active
-    /// coordinator with the highest term. If there is none, a takeover needs votes from more than half of
+    /// coordinator with the highest term, if it isn't lower than the one this worker followed; when none is but the
+    /// original coordinator is active, follows the original and takes its term. If there is none, a takeover needs votes from more than half of
     /// the members: this worker, and every reachable worker that has also lost its coordinator. A worker
     /// that still has one doesn't vote, so a worker cut off on its own can't take over. The first voter
     /// in succession order takes over.
@@ -358,6 +556,20 @@ internal sealed class DistributedWorker : IDisposable
             .Select(x => ((string, HealthCheckResponse)?)(x.First, x.Second!))
             .FirstOrDefault();
 
+        // No coordinator with this worker's term or a newer one answers, but the original does: the coordinator whose term
+        // this worker followed is gone (a temporary one that stopped before handing back). The original never takes a
+        // higher term from a worker, so this worker follows it whatever its own term, and takes the original's term from
+        // its reply, as it does when a coordinator hands over (see the moved_to reply).
+        bool originalWithLowerTerm = false;
+        if (best is null)
+        {
+            best = urls.Zip(answers)
+                .Where(x => x.Second is { IsCoordinator: true, IsActiveCoordinator: true, ProcessId: ShardCoordinator.OriginalCoordinatorId })
+                .Select(x => ((string, HealthCheckResponse)?)(x.First, x.Second!))
+                .FirstOrDefault();
+            originalWithLowerTerm = best is not null;
+        }
+
         ShardCoordinator? hosted = _hosted;
         if (hosted is { IsActive: true } && (best is null || hosted.Term >= best.Value.Health.Term))
         {
@@ -367,9 +579,19 @@ internal sealed class DistributedWorker : IDisposable
 
         if (best is { } found)
         {
+            // A temporary coordinator hosted here would otherwise go on counting this worker as a member it hears from
+            hosted?.StepDown($"its worker follows coordinator at {found.Url} with term {found.Health.Term}");
+            if (originalWithLowerTerm)
+            {
+                Interlocked.Exchange(ref _term, 0);
+                _logger.Log(LogLevel.Warning, $"Worker {_processId}: the coordinator of term {term} is gone; following the original coordinator at {found.Url} (term {found.Health.Term})");
+                _coordinatorUrl = found.Url;
+                return;
+            }
             if (!string.Equals(found.Url, _coordinatorUrl, StringComparison.OrdinalIgnoreCase))
             {
-                _logger.Log(LogLevel.Information, $"Worker {_processId}: following coordinator {found.Health.ProcessId} at {found.Url} (term {found.Health.Term})");
+                string name = ClusterId.IsValidId(found.Health.ProcessId) ? found.Health.ProcessId : "(unnamed)";
+                _logger.Log(LogLevel.Information, $"Worker {_processId}: following coordinator {name} at {found.Url} (term {found.Health.Term})");
                 _coordinatorUrl = found.Url;
             }
             return;
@@ -383,12 +605,14 @@ internal sealed class DistributedWorker : IDisposable
             .ToHashSet(StringComparer.Ordinal);
         voters.Add(_processId);
         int votes = members.Count(m => voters.Contains(m.ProcessId));
-        if (votes * 2 <= members.Count)
+        int size = Math.Max(members.Count, _minimumClusterSize);
+        if (votes * 2 <= size)
         {
             if (!_reportedNoTakeover)
             {
                 _reportedNoTakeover = true;
-                _logger.Log(LogLevel.Warning, $"Worker {_processId}: no coordinator found, and only {votes} of {members.Count} members have lost theirs, so none may take over. Check that workers can reach each other's listen URLs.");
+                string minimum = size > members.Count ? $" (the minimum cluster size is {size})" : string.Empty;
+                _logger.Log(LogLevel.Warning, $"Worker {_processId}: no coordinator found, and only {votes} of {members.Count} members have lost theirs{minimum}, so none may take over. Check that workers can reach each other's listen URLs.");
             }
             return;
         }
@@ -438,6 +662,7 @@ internal sealed class DistributedWorker : IDisposable
                 TotalShards = _totalShards,
                 MaxConcurrency = _maxConcurrency,
                 Members = members,
+                MinimumClusterSize = _minimumClusterSize,
                 MapHealth = false,
                 Timings = _timings
             });
@@ -572,7 +797,7 @@ internal sealed class DistributedWorker : IDisposable
         {
             try
             {
-                await _client.PostAsync($"{_coordinatorUrl}/unregister", new UnregisterRequest(_processId), _timings.RequestTimeout).ConfigureAwait(false);
+                await _client.PostAsync($"{_coordinatorUrl}/unregister", new UnregisterRequest(_processId, _instance, Interlocked.Increment(ref _sequence)), _timings.RequestTimeout).ConfigureAwait(false);
             }
             catch (Exception ex)
             {

@@ -133,10 +133,15 @@ public sealed class CommandBuilder
         return this;
     }
 
-    /// <summary>Adds a translation of the name and, for slash commands, the description, for one Discord locale such as "de".</summary>
+    /// <summary>
+    /// Adds a translation of the name and, for slash commands, the description, for one Discord locale such as "de".
+    /// User and message menu commands have no description, so a description for one throws ArgumentException.
+    /// </summary>
     public CommandBuilder WithTranslation(string locale, string name, string? description = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(locale);
+        if (_isMenu && description is not null)
+            throw new ArgumentException("User and message menu commands have no description to translate.", nameof(description));
         (_definition.name_localizations ??= [])[locale] = name;
         if (description is not null)
             (_definition.description_localizations ??= [])[locale] = description;

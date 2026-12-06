@@ -13,21 +13,32 @@ public sealed class HostedCommandTests : IAsyncLifetime
 {
     private const ulong Guild = 10;
     private readonly FakeHostBackend _backend = new();
-    private readonly ServerHosting _host;
+    private ServerHosting? _host;
 
     public HostedCommandTests()
     {
         _backend.Owner = [new ApplicationCommandDefinition { name = "status", type = 1, description = "The bot's own" }];
-        _host = new ServerHosting(new ServerHostingOptions { ListenAddress = Cluster.FreeUrl() + "/", AllowPlainLoopback = true }, _backend, new NativeLogger(LogLevel.Warning));
-        _host.AddClient(ServerHosting.NewClientKey(), Guild);
     }
 
-    public Task InitializeAsync() => _host.StartAsync(CancellationToken.None);
+    private ServerHosting Host => _host ?? throw new InvalidOperationException("Not started");
 
-    public async Task DisposeAsync() => await _host.DisposeAsync();
+    public async Task InitializeAsync()
+    {
+        (_host, _) = await Cluster.StartOnFreePortAsync(url =>
+        {
+            ServerHosting host = new(new ServerHostingOptions { ListenAddress = url + "/" }, _backend, new NativeLogger(LogLevel.Warning));
+            host.AddClient(ServerHosting.NewClientKey(), Guild);
+            return host;
+        }, host => host.StartAsync(CancellationToken.None), host => host.DisposeAsync());
+    }
+
+    public async Task DisposeAsync()
+    {
+        if (_host is not null) await _host.DisposeAsync();
+    }
 
     private Task<RawRestResponse> Call(string method, string path, string body = "")
-        => _host.CallAsync(Guild, method, path, string.Empty, Encoding.UTF8.GetBytes(body), "application/json", null, CancellationToken.None);
+        => Host.CallAsync(Guild, method, path, string.Empty, Encoding.UTF8.GetBytes(body), "application/json", null, CancellationToken.None);
 
     private static string Text(RawRestResponse r) => Encoding.UTF8.GetString(r.Body);
 
@@ -115,7 +126,7 @@ public sealed class HostedCommandTests : IAsyncLifetime
         _backend.Replies["GET /applications/900/guilds/10/commands"] = (200, BeforeRestart);
         await _backend.Commands.SyncAsync(Guild, force: true, CancellationToken.None);
         Assert.Equal(1, Count(_backend.LastCommandList, "old-bot"));               // unclaimed: kept for now
-        Assert.True(_host.IsClientInteraction(Guild, 2, _backend.CommandIds["play/1"], null));
+        Assert.True(Host.IsClientInteraction(Guild, 2, _backend.CommandIds["play/1"], null));
 
         RawRestResponse put = await Call("PUT", "/applications/900/guilds/10/commands", """[{"name":"play","description":"Plays"}]""");
 
@@ -172,24 +183,28 @@ public sealed class HostedCommandTests : IAsyncLifetime
         await Call("PUT", "/applications/900/commands", """[{"name":"play","description":"Plays"}]""");
         _backend.OwnerComponents.Add("bot:refresh");
 
-        Assert.True(_host.IsClientInteraction(Guild, 2, _backend.CommandIds["play/1"], null));
-        Assert.True(_host.IsClientInteraction(Guild, 4, _backend.CommandIds["play/1"], null));
-        Assert.False(_host.IsClientInteraction(Guild, 2, _backend.CommandIds["status/1"], null));
-        Assert.True(_host.IsClientInteraction(Guild, 3, 0, "client:button"));
-        Assert.False(_host.IsClientInteraction(Guild, 3, 0, "bot:refresh"));
-        Assert.False(_host.IsClientInteraction(20, 2, _backend.CommandIds["play/1"], null)); // not a hosted server
+        Assert.True(Host.IsClientInteraction(Guild, 2, _backend.CommandIds["play/1"], null));
+        Assert.True(Host.IsClientInteraction(Guild, 4, _backend.CommandIds["play/1"], null));
+        Assert.False(Host.IsClientInteraction(Guild, 2, _backend.CommandIds["status/1"], null));
+        Assert.True(Host.IsClientInteraction(Guild, 3, 0, "client:button"));
+        Assert.False(Host.IsClientInteraction(Guild, 3, 0, "bot:refresh"));
+        Assert.False(Host.IsClientInteraction(20, 2, _backend.CommandIds["play/1"], null)); // not a hosted server
     }
 
     [Fact]
     public async Task An_unchanged_list_is_not_sent_again()
     {
         _backend.Hosted = false;
-        await _backend.Commands.SyncAsync(30, force: false, CancellationToken.None);
-        int puts = _backend.Calls.Count(c => c.Method == "PUT");
+        int before = _backend.Calls.Count(c => c.Method == "PUT" && c.Guild == 30);
+        RawRestResponse first = await _backend.Commands.SyncAsync(30, force: false, CancellationToken.None);
+        int puts = _backend.Calls.Count(c => c.Method == "PUT" && c.Guild == 30);
         RawRestResponse again = await _backend.Commands.SyncAsync(30, force: false, CancellationToken.None);
 
+        // The first sync sent the list, so the second has something to compare with
+        Assert.Equal(200, first.StatusCode);
+        Assert.Equal(before + 1, puts);
         Assert.Equal(204, again.StatusCode);
-        Assert.Equal(puts, _backend.Calls.Count(c => c.Method == "PUT"));
+        Assert.Equal(puts, _backend.Calls.Count(c => c.Method == "PUT" && c.Guild == 30));
     }
 
     [Fact]

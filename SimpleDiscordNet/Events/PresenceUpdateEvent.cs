@@ -18,9 +18,6 @@ public sealed record PresenceUpdateEvent
     
     /// <summary>The user's current activities.</summary>
     public Activity[] Activities { get; init; } = [];
-    
-    /// <summary>When the user started their current activity.</summary>
-    public DateTimeOffset? Since { get; init; }
 }
 
 /// <summary>
@@ -37,6 +34,6 @@ public sealed record Activity
     /// <summary>Stream URL, if type is streaming.</summary>
     public string? Url { get; init; }
     
-    /// <summary>Timestamp when activity started.</summary>
+    /// <summary>When the activity was added to the user's session (Discord's <c>created_at</c>).</summary>
     public DateTimeOffset? CreatedAt { get; init; }
 }

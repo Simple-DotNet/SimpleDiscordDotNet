@@ -16,7 +16,7 @@ public sealed record SessionStartLimit
     /// <summary>Logins left: Discord's last figure minus the fresh logins this process made since.</summary>
     public required int Remaining { get; init; }
 
-    /// <summary>When Discord resets the count, worked out from its reset_after.</summary>
+    /// <summary>When Discord resets the count, worked out from its reset_after (at most 7 days from when it was read, whatever the figure).</summary>
     public required DateTimeOffset ResetsAt { get; init; }
 
     /// <summary>How many shards may log in at the same time, every 5 seconds.</summary>
@@ -73,13 +73,16 @@ internal sealed class SessionStartTracker
         }
     }
 
+    /// <summary>The longest wait until the reset that is believed: 7 days. Discord's is at most a day (the limit counts per 24 hours), so anything above is a bad figure and is cut rather than overflowing the time it is added to.</summary>
+    internal const long MaxResetAfterMs = 7L * 24 * 60 * 60 * 1000;
+
     public void Update(SessionStartLimitResponse response, DateTimeOffset now)
     {
         SessionStartLimit limit = new()
         {
             Total = response.Total,
             Remaining = response.Remaining,
-            ResetsAt = now + TimeSpan.FromMilliseconds(Math.Max(0, response.ResetAfter)),
+            ResetsAt = now + TimeSpan.FromMilliseconds(Math.Clamp(response.ResetAfter, 0, MaxResetAfterMs)),
             MaxConcurrency = Math.Max(1, response.MaxConcurrency),
             ReadAt = now
         };

@@ -17,7 +17,7 @@ public class GatewayConnectionTests : IDisposable
 
     public GatewayConnectionTests()
     {
-        _gateway = new GatewayClient("secret-token", DiscordIntents.Guilds, Json.Options, debugLog: _debug.Add, gatewayUri: _server.Uri);
+        _gateway = new GatewayClient("secret-token", DiscordIntents.Guilds, Json.Options, debugLog: _debug.Add, gatewayUri: _server.Uri, useProxy: false);
     }
 
     public void Dispose()
@@ -77,6 +77,9 @@ public class GatewayConnectionTests : IDisposable
     [Fact]
     public async Task Answers_a_heartbeat_request_immediately()
     {
+        // The client's own first heartbeat waits the whole interval, so no beat of its own can land inside this test and
+        // pass for the answer to the request
+        _gateway.FirstHeartbeatFraction = static () => 1.0;
         FakeConnection connection = await ConnectAndIdentifyAsync();
 
         await connection.SendAsync("""{"op":1,"d":null,"s":null,"t":null}""");
@@ -114,7 +117,9 @@ public class GatewayConnectionTests : IDisposable
         Exception? reason = await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.Contains(closeCode.ToString(), reason!.Message);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _server.NextConnectionAsync(timeoutMs: 2500));
+        // The stop is checked as a state, not as silence after a wait: the client sets it before it reports the
+        // disconnect, and a retried code would leave it set to reconnect
+        Assert.False(_gateway.WillReconnect);
     }
 
     [Fact]
@@ -181,15 +186,30 @@ public class GatewayConnectionTests : IDisposable
     [Fact]
     public async Task Identify_waits_for_the_shard_gate()
     {
-        TaskCompletionSource<int> gateCalled = new();
-        using GatewayClient shard = new("token", DiscordIntents.Guilds, Json.Options, shardId: 3, totalShards: 4, gatewayUri: _server.Uri,
-            identifyGate: (id, _) => { gateCalled.TrySetResult(id); return Task.CompletedTask; });
+        TaskCompletionSource<int> gateCalled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using GatewayClient shard = new("token", DiscordIntents.Guilds, Json.Options, shardId: 3, totalShards: 4, gatewayUri: _server.Uri, useProxy: false,
+            identifyGate: (id, _) => { gateCalled.TrySetResult(id); return release.Task; });
+        // The client's own first heartbeat waits the whole (longest) interval: no beat of its own can land meanwhile
+        shard.FirstHeartbeatFraction = static () => 1.0;
 
         await shard.ConnectAsync(CancellationToken.None);
         FakeConnection connection = await _server.NextConnectionAsync();
-        await connection.HelloAsync();
-        await connection.ReceiveOpAsync(2);
+        await connection.HelloAsync(heartbeatIntervalMs: GatewayClient.MaxHeartbeatIntervalMs);
+        Assert.Equal(3, await gateCalled.Task.WaitAsync(TimeSpan.FromSeconds(10)));
 
-        Assert.Equal(3, await gateCalled.Task.WaitAsync(TimeSpan.FromSeconds(1)));
+        // The client is now held in the gate. A heartbeat request is answered in order with everything the client sent
+        // before it, so when its reply arrives and no login came before it, the login was not sent ahead of the gate.
+        await connection.SendAsync("""{"op":1,"d":null,"s":null,"t":null}""");
+        while (true)
+        {
+            (int op, _, _) = await connection.ReceiveAsync(timeoutMs: 10000);
+            Assert.NotEqual(2, op); // a login before the gate let it through
+            if (op == 1) break;
+        }
+
+        release.SetResult();
+        JsonElement identify = await connection.ReceiveOpAsync(2);
+        Assert.Equal(3, identify.GetProperty("d").GetProperty("shard")[0].GetInt32());
     }
 }

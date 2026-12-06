@@ -25,6 +25,8 @@ namespace SimpleDiscordNet.Events;
 /// DiscordEvents.MessageCreated -= OnMessageCreated;
 /// </code>
 /// </para>
+/// <para>Each handler is called on its own. A handler that throws doesn't stop the handlers after it or the bot: its
+/// exception is raised through <see cref="Error"/> (an Error or Log handler that throws is ignored).</para>
 /// </remarks>
 public static class DiscordEvents
 {
@@ -42,15 +44,56 @@ public static class DiscordEvents
     public static event EventHandler<LogMessage>? Log;
 
     internal static void RaiseConnected(object? sender)
-        => Connected?.Invoke(sender, EventArgs.Empty);
+        => Raise(Connected, sender);
     internal static void RaiseSessionResumed(object? sender)
-        => SessionResumed?.Invoke(sender, EventArgs.Empty);
+        => Raise(SessionResumed, sender);
     internal static void RaiseDisconnected(object? sender, Exception? ex)
-        => Disconnected?.Invoke(sender, ex);
+        => Raise(Disconnected, sender, ex);
+
+    /// <summary>
+    /// Calls each handler on its own. One that throws doesn't stop the handlers after it or the caller (the gateway's
+    /// receive loop, the bot's own work after the event): its exception is raised through <see cref="Error"/>.
+    /// </summary>
+    private static void Raise(EventHandler? handlers, object? sender)
+    {
+        foreach (EventHandler handler in Delegate.EnumerateInvocationList(handlers))
+        {
+            try { handler(sender, EventArgs.Empty); }
+            catch (Exception ex) { RaiseError(sender, ex); }
+        }
+    }
+
+    /// <inheritdoc cref="Raise(EventHandler?, object?)"/>
+    private static void Raise<T>(EventHandler<T>? handlers, object? sender, T e)
+    {
+        foreach (EventHandler<T> handler in Delegate.EnumerateInvocationList(handlers))
+        {
+            try { handler(sender, e); }
+            catch (Exception ex) { RaiseError(sender, ex); }
+        }
+    }
+
+    /// <summary>Calls each Error handler on its own, so one that throws doesn't stop the others or the caller.</summary>
     internal static void RaiseError(object? sender, Exception ex)
-        => Error?.Invoke(sender, ex);
+    {
+        if (Error is not { } handlers) return;
+        foreach (Delegate handler in handlers.GetInvocationList())
+        {
+            try { ((EventHandler<Exception>)handler)(sender, ex); }
+            catch { /* An Error handler that fails has nowhere left to report to */ }
+        }
+    }
+
+    /// <summary>Calls each Log handler on its own, so one that throws doesn't stop the others or the caller.</summary>
     internal static void RaiseLog(object? sender, LogMessage msg)
-        => Log?.Invoke(sender, msg);
+    {
+        if (Log is not { } handlers) return;
+        foreach (Delegate handler in handlers.GetInvocationList())
+        {
+            try { ((EventHandler<LogMessage>)handler)(sender, msg); }
+            catch { /* A Log handler that fails has nowhere left to report to */ }
+        }
+    }
 
     // ---- Domain events ----
     /// <summary>Fired when the bot joins a guild or receives GUILD_CREATE from Discord.</summary>
@@ -177,13 +220,13 @@ public static class DiscordEvents
     public static event EventHandler<DirectMessageEvent>? DirectMessageReceived;
 
     // Auto Moderation
-    /// <summary>Fired when an auto-moderation rule is created. Requires GUILD_MODERATION intent.</summary>
+    /// <summary>Fired when an auto-moderation rule is created. Requires AUTO_MODERATION_CONFIGURATION intent.</summary>
     public static event EventHandler<AutoModerationRuleCreatedEvent>? AutoModerationRuleCreated;
-    /// <summary>Fired when an auto-moderation rule is updated. Requires GUILD_MODERATION intent.</summary>
+    /// <summary>Fired when an auto-moderation rule is updated. Requires AUTO_MODERATION_CONFIGURATION intent.</summary>
     public static event EventHandler<AutoModerationRuleUpdatedEvent>? AutoModerationRuleUpdated;
-    /// <summary>Fired when an auto-moderation rule is deleted. Requires GUILD_MODERATION intent.</summary>
+    /// <summary>Fired when an auto-moderation rule is deleted. Requires AUTO_MODERATION_CONFIGURATION intent.</summary>
     public static event EventHandler<AutoModerationRuleDeletedEvent>? AutoModerationRuleDeleted;
-    /// <summary>Fired when an auto-moderation action is executed. Requires GUILD_MODERATION intent.</summary>
+    /// <summary>Fired when an auto-moderation action is executed. Requires AUTO_MODERATION_EXECUTION intent.</summary>
     public static event EventHandler<AutoModerationActionExecutionEvent>? AutoModerationActionExecution;
 
     // Stage Instance
@@ -232,90 +275,91 @@ public static class DiscordEvents
     /// <summary>Fired when a vote is removed from a poll.</summary>
     public static event EventHandler<PollVoteRemovedEvent>? PollVoteRemoved;
 
-    internal static void RaiseGuildAdded(object? sender, GuildEvent e) => GuildAdded?.Invoke(sender, e);
-    internal static void RaiseGuildUpdated(object? sender, GuildEvent e) => GuildUpdated?.Invoke(sender, e);
-    internal static void RaiseGuildRemoved(object? sender, string id) => GuildRemoved?.Invoke(sender, id);
-    internal static void RaiseGuildReady(object? sender, GuildEvent e) => GuildReady?.Invoke(sender, e);
+    // Each handler runs on its own: one that throws is raised through Error, and the handlers after it still run
+    internal static void RaiseGuildAdded(object? sender, GuildEvent e) => Raise(GuildAdded, sender, e);
+    internal static void RaiseGuildUpdated(object? sender, GuildEvent e) => Raise(GuildUpdated, sender, e);
+    internal static void RaiseGuildRemoved(object? sender, string id) => Raise(GuildRemoved, sender, id);
+    internal static void RaiseGuildReady(object? sender, GuildEvent e) => Raise(GuildReady, sender, e);
 
-    internal static void RaiseChannelCreated(object? sender, ChannelEvent e) => ChannelCreated?.Invoke(sender, e);
-    internal static void RaiseChannelUpdated(object? sender, ChannelEvent e) => ChannelUpdated?.Invoke(sender, e);
-    internal static void RaiseChannelDeleted(object? sender, ChannelEvent e) => ChannelDeleted?.Invoke(sender, e);
+    internal static void RaiseChannelCreated(object? sender, ChannelEvent e) => Raise(ChannelCreated, sender, e);
+    internal static void RaiseChannelUpdated(object? sender, ChannelEvent e) => Raise(ChannelUpdated, sender, e);
+    internal static void RaiseChannelDeleted(object? sender, ChannelEvent e) => Raise(ChannelDeleted, sender, e);
 
-    internal static void RaiseRoleCreated(object? sender, RoleEvent e) => RoleCreated?.Invoke(sender, e);
-    internal static void RaiseRoleUpdated(object? sender, RoleEvent e) => RoleUpdated?.Invoke(sender, e);
-    internal static void RaiseRoleDeleted(object? sender, RoleEvent e) => RoleDeleted?.Invoke(sender, e);
+    internal static void RaiseRoleCreated(object? sender, RoleEvent e) => Raise(RoleCreated, sender, e);
+    internal static void RaiseRoleUpdated(object? sender, RoleEvent e) => Raise(RoleUpdated, sender, e);
+    internal static void RaiseRoleDeleted(object? sender, RoleEvent e) => Raise(RoleDeleted, sender, e);
 
-    internal static void RaiseThreadCreated(object? sender, ThreadEvent e) => ThreadCreated?.Invoke(sender, e);
-    internal static void RaiseThreadUpdated(object? sender, ThreadEvent e) => ThreadUpdated?.Invoke(sender, e);
-    internal static void RaiseThreadDeleted(object? sender, ThreadEvent e) => ThreadDeleted?.Invoke(sender, e);
-    internal static void RaiseThreadMemberUpdated(object? sender, ThreadMemberUpdateEvent e) => ThreadMemberUpdated?.Invoke(sender, e);
-    internal static void RaiseThreadMembersUpdated(object? sender, ThreadMembersUpdateEvent e) => ThreadMembersUpdated?.Invoke(sender, e);
-    internal static void RaiseThreadListSynced(object? sender, ThreadListSyncEvent e) => ThreadListSynced?.Invoke(sender, e);
-    internal static void RaiseChannelPinsUpdated(object? sender, ChannelPinsUpdateEvent e) => ChannelPinsUpdated?.Invoke(sender, e);
-    internal static void RaiseGatewayRateLimited(object? sender, GatewayRateLimitedEvent e) => GatewayRateLimited?.Invoke(sender, e);
+    internal static void RaiseThreadCreated(object? sender, ThreadEvent e) => Raise(ThreadCreated, sender, e);
+    internal static void RaiseThreadUpdated(object? sender, ThreadEvent e) => Raise(ThreadUpdated, sender, e);
+    internal static void RaiseThreadDeleted(object? sender, ThreadEvent e) => Raise(ThreadDeleted, sender, e);
+    internal static void RaiseThreadMemberUpdated(object? sender, ThreadMemberUpdateEvent e) => Raise(ThreadMemberUpdated, sender, e);
+    internal static void RaiseThreadMembersUpdated(object? sender, ThreadMembersUpdateEvent e) => Raise(ThreadMembersUpdated, sender, e);
+    internal static void RaiseThreadListSynced(object? sender, ThreadListSyncEvent e) => Raise(ThreadListSynced, sender, e);
+    internal static void RaiseChannelPinsUpdated(object? sender, ChannelPinsUpdateEvent e) => Raise(ChannelPinsUpdated, sender, e);
+    internal static void RaiseGatewayRateLimited(object? sender, GatewayRateLimitedEvent e) => Raise(GatewayRateLimited, sender, e);
 
-    internal static void RaiseMessageCreated(object? sender, MessageCreateEvent e) => MessageCreated?.Invoke(sender, e);
-    internal static void RaiseMessageUpdated(object? sender, MessageUpdateEvent e) => MessageUpdated?.Invoke(sender, e);
-    internal static void RaiseMessageDeleted(object? sender, MessageEvent e) => MessageDeleted?.Invoke(sender, e);
-    internal static void RaiseMessagesBulkDeleted(object? sender, MessageEvent e) => MessagesBulkDeleted?.Invoke(sender, e);
+    internal static void RaiseMessageCreated(object? sender, MessageCreateEvent e) => Raise(MessageCreated, sender, e);
+    internal static void RaiseMessageUpdated(object? sender, MessageUpdateEvent e) => Raise(MessageUpdated, sender, e);
+    internal static void RaiseMessageDeleted(object? sender, MessageEvent e) => Raise(MessageDeleted, sender, e);
+    internal static void RaiseMessagesBulkDeleted(object? sender, MessageEvent e) => Raise(MessagesBulkDeleted, sender, e);
 
-    internal static void RaiseReactionAdded(object? sender, ReactionEvent e) => ReactionAdded?.Invoke(sender, e);
-    internal static void RaiseReactionRemoved(object? sender, ReactionEvent e) => ReactionRemoved?.Invoke(sender, e);
-    internal static void RaiseReactionsClearedForEmoji(object? sender, ReactionEvent e) => ReactionsClearedForEmoji?.Invoke(sender, e);
-    internal static void RaiseReactionsCleared(object? sender, MessageEvent e) => ReactionsCleared?.Invoke(sender, e);
+    internal static void RaiseReactionAdded(object? sender, ReactionEvent e) => Raise(ReactionAdded, sender, e);
+    internal static void RaiseReactionRemoved(object? sender, ReactionEvent e) => Raise(ReactionRemoved, sender, e);
+    internal static void RaiseReactionsClearedForEmoji(object? sender, ReactionEvent e) => Raise(ReactionsClearedForEmoji, sender, e);
+    internal static void RaiseReactionsCleared(object? sender, MessageEvent e) => Raise(ReactionsCleared, sender, e);
 
-    internal static void RaiseMemberJoined(object? sender, MemberEvent e) => MemberJoined?.Invoke(sender, e);
-    internal static void RaiseMemberUpdated(object? sender, MemberEvent e) => MemberUpdated?.Invoke(sender, e);
-    internal static void RaiseMemberLeft(object? sender, MemberEvent e) => MemberLeft?.Invoke(sender, e);
+    internal static void RaiseMemberJoined(object? sender, MemberEvent e) => Raise(MemberJoined, sender, e);
+    internal static void RaiseMemberUpdated(object? sender, MemberEvent e) => Raise(MemberUpdated, sender, e);
+    internal static void RaiseMemberLeft(object? sender, MemberEvent e) => Raise(MemberLeft, sender, e);
 
-    internal static void RaiseGuildMembersChunk(object? sender, GuildMembersChunkEvent e) => GuildMembersChunk?.Invoke(sender, e);
+    internal static void RaiseGuildMembersChunk(object? sender, GuildMembersChunkEvent e) => Raise(GuildMembersChunk, sender, e);
 
-    internal static void RaiseBanAdded(object? sender, BanEvent e) => BanAdded?.Invoke(sender, e);
-    internal static void RaiseBanRemoved(object? sender, BanEvent e) => BanRemoved?.Invoke(sender, e);
+    internal static void RaiseBanAdded(object? sender, BanEvent e) => Raise(BanAdded, sender, e);
+    internal static void RaiseBanRemoved(object? sender, BanEvent e) => Raise(BanRemoved, sender, e);
 
-    internal static void RaiseBotUserUpdated(object? sender, BotUserEvent e) => BotUserUpdated?.Invoke(sender, e);
+    internal static void RaiseBotUserUpdated(object? sender, BotUserEvent e) => Raise(BotUserUpdated, sender, e);
 
-    internal static void RaiseAuditLogEntryCreated(object? sender, AuditLogEvent e) => AuditLogEntryCreated?.Invoke(sender, e);
+    internal static void RaiseAuditLogEntryCreated(object? sender, AuditLogEvent e) => Raise(AuditLogEntryCreated, sender, e);
 
-    internal static void RaiseInteractionCreated(object? sender, InteractionCreateEvent e) => InteractionCreated?.Invoke(sender, e);
-    internal static void RaiseGuildEmojisUpdated(object? sender, GuildEmojisUpdateEvent e) => GuildEmojisUpdated?.Invoke(sender, e);
-    internal static void RaiseVoiceStateUpdated(object? sender, VoiceStateUpdateEvent e) => VoiceStateUpdated?.Invoke(sender, e);
-    internal static void RaisePresenceUpdated(object? sender, PresenceUpdateEvent e) => PresenceUpdated?.Invoke(sender, e);
-    internal static void RaiseTypingStarted(object? sender, TypingStartEvent e) => TypingStarted?.Invoke(sender, e);
-    internal static void RaiseWebhooksUpdated(object? sender, WebhooksUpdateEvent e) => WebhooksUpdated?.Invoke(sender, e);
-    internal static void RaiseInviteCreated(object? sender, InviteCreateEvent e) => InviteCreated?.Invoke(sender, e);
-    internal static void RaiseInviteDeleted(object? sender, InviteDeleteEvent e) => InviteDeleted?.Invoke(sender, e);
-    internal static void RaiseGuildIntegrationsUpdated(object? sender, GuildIntegrationsUpdateEvent e) => GuildIntegrationsUpdated?.Invoke(sender, e);
+    internal static void RaiseInteractionCreated(object? sender, InteractionCreateEvent e) => Raise(InteractionCreated, sender, e);
+    internal static void RaiseGuildEmojisUpdated(object? sender, GuildEmojisUpdateEvent e) => Raise(GuildEmojisUpdated, sender, e);
+    internal static void RaiseVoiceStateUpdated(object? sender, VoiceStateUpdateEvent e) => Raise(VoiceStateUpdated, sender, e);
+    internal static void RaisePresenceUpdated(object? sender, PresenceUpdateEvent e) => Raise(PresenceUpdated, sender, e);
+    internal static void RaiseTypingStarted(object? sender, TypingStartEvent e) => Raise(TypingStarted, sender, e);
+    internal static void RaiseWebhooksUpdated(object? sender, WebhooksUpdateEvent e) => Raise(WebhooksUpdated, sender, e);
+    internal static void RaiseInviteCreated(object? sender, InviteCreateEvent e) => Raise(InviteCreated, sender, e);
+    internal static void RaiseInviteDeleted(object? sender, InviteDeleteEvent e) => Raise(InviteDeleted, sender, e);
+    internal static void RaiseGuildIntegrationsUpdated(object? sender, GuildIntegrationsUpdateEvent e) => Raise(GuildIntegrationsUpdated, sender, e);
 
-    internal static void RaiseDirectMessageReceived(object? sender, DirectMessageEvent e) => DirectMessageReceived?.Invoke(sender, e);
+    internal static void RaiseDirectMessageReceived(object? sender, DirectMessageEvent e) => Raise(DirectMessageReceived, sender, e);
 
-    internal static void RaiseAutoModerationRuleCreated(object? sender, AutoModerationRuleCreatedEvent e) => AutoModerationRuleCreated?.Invoke(sender, e);
-    internal static void RaiseAutoModerationRuleUpdated(object? sender, AutoModerationRuleUpdatedEvent e) => AutoModerationRuleUpdated?.Invoke(sender, e);
-    internal static void RaiseAutoModerationRuleDeleted(object? sender, AutoModerationRuleDeletedEvent e) => AutoModerationRuleDeleted?.Invoke(sender, e);
-    internal static void RaiseAutoModerationActionExecution(object? sender, AutoModerationActionExecutionEvent e) => AutoModerationActionExecution?.Invoke(sender, e);
+    internal static void RaiseAutoModerationRuleCreated(object? sender, AutoModerationRuleCreatedEvent e) => Raise(AutoModerationRuleCreated, sender, e);
+    internal static void RaiseAutoModerationRuleUpdated(object? sender, AutoModerationRuleUpdatedEvent e) => Raise(AutoModerationRuleUpdated, sender, e);
+    internal static void RaiseAutoModerationRuleDeleted(object? sender, AutoModerationRuleDeletedEvent e) => Raise(AutoModerationRuleDeleted, sender, e);
+    internal static void RaiseAutoModerationActionExecution(object? sender, AutoModerationActionExecutionEvent e) => Raise(AutoModerationActionExecution, sender, e);
 
-    internal static void RaiseStageInstanceCreated(object? sender, StageInstanceCreatedEvent e) => StageInstanceCreated?.Invoke(sender, e);
-    internal static void RaiseStageInstanceUpdated(object? sender, StageInstanceUpdatedEvent e) => StageInstanceUpdated?.Invoke(sender, e);
-    internal static void RaiseStageInstanceDeleted(object? sender, StageInstanceDeletedEvent e) => StageInstanceDeleted?.Invoke(sender, e);
+    internal static void RaiseStageInstanceCreated(object? sender, StageInstanceCreatedEvent e) => Raise(StageInstanceCreated, sender, e);
+    internal static void RaiseStageInstanceUpdated(object? sender, StageInstanceUpdatedEvent e) => Raise(StageInstanceUpdated, sender, e);
+    internal static void RaiseStageInstanceDeleted(object? sender, StageInstanceDeletedEvent e) => Raise(StageInstanceDeleted, sender, e);
 
-    internal static void RaiseGuildScheduledEventCreated(object? sender, GuildScheduledEventCreatedEvent e) => GuildScheduledEventCreated?.Invoke(sender, e);
-    internal static void RaiseGuildScheduledEventUpdated(object? sender, GuildScheduledEventUpdatedEvent e) => GuildScheduledEventUpdated?.Invoke(sender, e);
-    internal static void RaiseGuildScheduledEventDeleted(object? sender, GuildScheduledEventDeletedEvent e) => GuildScheduledEventDeleted?.Invoke(sender, e);
-    internal static void RaiseGuildScheduledEventUserAdded(object? sender, GuildScheduledEventUserAddedEvent e) => GuildScheduledEventUserAdded?.Invoke(sender, e);
-    internal static void RaiseGuildScheduledEventUserRemoved(object? sender, GuildScheduledEventUserRemovedEvent e) => GuildScheduledEventUserRemoved?.Invoke(sender, e);
+    internal static void RaiseGuildScheduledEventCreated(object? sender, GuildScheduledEventCreatedEvent e) => Raise(GuildScheduledEventCreated, sender, e);
+    internal static void RaiseGuildScheduledEventUpdated(object? sender, GuildScheduledEventUpdatedEvent e) => Raise(GuildScheduledEventUpdated, sender, e);
+    internal static void RaiseGuildScheduledEventDeleted(object? sender, GuildScheduledEventDeletedEvent e) => Raise(GuildScheduledEventDeleted, sender, e);
+    internal static void RaiseGuildScheduledEventUserAdded(object? sender, GuildScheduledEventUserAddedEvent e) => Raise(GuildScheduledEventUserAdded, sender, e);
+    internal static void RaiseGuildScheduledEventUserRemoved(object? sender, GuildScheduledEventUserRemovedEvent e) => Raise(GuildScheduledEventUserRemoved, sender, e);
 
-    internal static void RaiseIntegrationCreated(object? sender, IntegrationCreatedEvent e) => IntegrationCreated?.Invoke(sender, e);
-    internal static void RaiseIntegrationUpdated(object? sender, IntegrationUpdatedEvent e) => IntegrationUpdated?.Invoke(sender, e);
-    internal static void RaiseIntegrationDeleted(object? sender, IntegrationDeletedEvent e) => IntegrationDeleted?.Invoke(sender, e);
+    internal static void RaiseIntegrationCreated(object? sender, IntegrationCreatedEvent e) => Raise(IntegrationCreated, sender, e);
+    internal static void RaiseIntegrationUpdated(object? sender, IntegrationUpdatedEvent e) => Raise(IntegrationUpdated, sender, e);
+    internal static void RaiseIntegrationDeleted(object? sender, IntegrationDeletedEvent e) => Raise(IntegrationDeleted, sender, e);
 
-    internal static void RaiseVoiceServerUpdated(object? sender, VoiceServerUpdateEvent e) => VoiceServerUpdated?.Invoke(sender, e);
+    internal static void RaiseVoiceServerUpdated(object? sender, VoiceServerUpdateEvent e) => Raise(VoiceServerUpdated, sender, e);
 
-    internal static void RaiseGuildJoinRequestCreated(object? sender, GuildJoinRequestCreatedEvent e) => GuildJoinRequestCreated?.Invoke(sender, e);
-    internal static void RaiseGuildJoinRequestUpdated(object? sender, GuildJoinRequestUpdatedEvent e) => GuildJoinRequestUpdated?.Invoke(sender, e);
-    internal static void RaiseGuildJoinRequestDeleted(object? sender, GuildJoinRequestDeletedEvent e) => GuildJoinRequestDeleted?.Invoke(sender, e);
+    internal static void RaiseGuildJoinRequestCreated(object? sender, GuildJoinRequestCreatedEvent e) => Raise(GuildJoinRequestCreated, sender, e);
+    internal static void RaiseGuildJoinRequestUpdated(object? sender, GuildJoinRequestUpdatedEvent e) => Raise(GuildJoinRequestUpdated, sender, e);
+    internal static void RaiseGuildJoinRequestDeleted(object? sender, GuildJoinRequestDeletedEvent e) => Raise(GuildJoinRequestDeleted, sender, e);
 
-    internal static void RaisePollVoteAdded(object? sender, PollVoteAddedEvent e) => PollVoteAdded?.Invoke(sender, e);
-    internal static void RaisePollVoteRemoved(object? sender, PollVoteRemovedEvent e) => PollVoteRemoved?.Invoke(sender, e);
+    internal static void RaisePollVoteAdded(object? sender, PollVoteAddedEvent e) => Raise(PollVoteAdded, sender, e);
+    internal static void RaisePollVoteRemoved(object? sender, PollVoteRemovedEvent e) => Raise(PollVoteRemoved, sender, e);
 
     /// <summary>
     /// Clears every subscriber from every static event on this class.

@@ -1,5 +1,4 @@
 using System.Collections.Specialized;
-using System.Diagnostics;
 using SimpleDiscordNet.Collections;
 using SimpleDiscordNet.Core;
 using SimpleDiscordNet.Entities;
@@ -99,6 +98,7 @@ public class EntityCacheTests
     public void Set_channels_accepts_the_guilds_own_live_list()
     {
         EntityCache cache = new();
+        cache.UpsertGuild(Guild());
         cache.SetChannels(1, [new DiscordChannel { Id = 2, Type = 0 }]);
 
         cache.SetChannels(1, cache.GetLiveChannels(1)!);
@@ -124,6 +124,7 @@ public class EntityCacheTests
     public void Removed_members_can_be_added_again()
     {
         EntityCache cache = new();
+        cache.UpsertGuild(Guild());
         cache.UpsertMember(1, Member(1));
 
         cache.RemoveMember(1, 1);
@@ -133,19 +134,24 @@ public class EntityCacheTests
     }
 
     [Fact]
-    public void Loading_a_large_guild_in_chunks_stays_fast()
+    public void Loading_a_large_guild_in_chunks_adds_each_chunk_in_one_step()
     {
+        // Linear loading means a chunk is appended as a whole: the list changes once per chunk. A load that added or looked
+        // up its members one by one (the quadratic way) would change the list once per member. This counts the changes,
+        // so the result doesn't depend on how fast the machine is.
         EntityCache cache = new();
         cache.UpsertGuild(Guild());
-        Stopwatch stopwatch = Stopwatch.StartNew();
+        cache.UpsertMembers(1, Enumerable.Range(0, 1000).Select(i => Member((ulong)i + 1)).ToArray());
+        int changes = 0;
+        cache.GetLiveMembers(1)!.CollectionChanged += (_, _) => changes++;
 
-        for (ulong chunk = 0; chunk < 100; chunk++)
+        for (ulong chunk = 1; chunk < 100; chunk++)
         {
             cache.UpsertMembers(1, Enumerable.Range(0, 1000).Select(i => Member((chunk * 1000) + (ulong)i + 1)).ToArray());
         }
 
         Assert.Equal(100_000, cache.GetLiveMembers(1)!.ToArray().Length);
-        Assert.True(stopwatch.ElapsedMilliseconds < 5000, $"Took {stopwatch.ElapsedMilliseconds}ms.");
+        Assert.Equal(99, changes);
     }
 
     [Fact]

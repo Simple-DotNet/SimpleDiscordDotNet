@@ -35,14 +35,6 @@ internal sealed class ModifyEmojiRequest
     public string[]? roles { get; init; }
 }
 
-internal sealed class CreateStickerRequest
-{
-    public string? name { get; init; }
-    public string? description { get; init; }
-    public string? tags { get; init; }
-    public string? file { get; init; }
-}
-
 internal sealed class ModifyStickerRequest
 {
     public string? name { get; init; }
@@ -142,6 +134,12 @@ internal sealed class EditMessageRequest
     public Embed[]? embeds { get; init; }
     public IComponent[]? components { get; init; }
     public AttachmentReference[]? attachments { get; init; }
+
+    // Without it Discord parses the new text with its default allowances, so a builder's WithNoMentions would still ping
+    public AllowedMentionsPayload? allowed_mentions { get; init; }
+
+    // Discord takes SUPPRESS_EMBEDS and IS_COMPONENTS_V2 on an edit
+    public int? flags { get; init; }
 }
 
 internal sealed class ModifyGuildRequest

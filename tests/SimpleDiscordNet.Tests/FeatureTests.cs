@@ -23,7 +23,8 @@ internal sealed class BotFixture : IDisposable
 
     public BotFixture()
     {
-        typeof(DiscordBot).GetField("_rest", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(Bot, _rest.Rest);
+        // The bot's own client is replaced and disposed (its rate limiter's timers stop); the bot disposes the stub's
+        Bot.UseRestForTests(_rest.Rest);
     }
 
     public string LastRoute => Handler.Requests[^1].RequestUri!.PathAndQuery.Replace("/api/v10", string.Empty);
@@ -186,6 +187,10 @@ public class ChannelFeatureTests : IDisposable
         DiscordChannel hidden = Dispatch("""{"id":"1","guild_id":"2","type":0,"position":3,"parent_id":null,"name":"___hidden___","topic":null,"flags":131072,"permission_overwrites":[{"id":"2","type":0,"allow":"0","deny":"1024"}]}""");
 
         Assert.True(hidden.IsObfuscated);
+
+        // Controls: the placeholder name without the flag is an ordinary channel, and the flag with an ordinary name is hidden
+        Assert.False(Dispatch("""{"id":"4","guild_id":"2","type":0,"position":3,"name":"___hidden___","flags":0}""").IsObfuscated);
+        Assert.True(Dispatch("""{"id":"5","guild_id":"2","type":0,"position":3,"name":"general","flags":131072}""").IsObfuscated);
     }
 
     [Fact]

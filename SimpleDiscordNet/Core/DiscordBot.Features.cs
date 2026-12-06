@@ -44,7 +44,7 @@ public sealed partial class DiscordBot
             auto_archive_duration = autoArchiveMinutes,
             type = isPrivate ? PrivateThreadType : PublicThreadType
         };
-        return _rest.PostAsync<DiscordChannel>($"/channels/{channelId}/threads", request, ct);
+        return _rest.PostAsync<DiscordChannel>($"/channels/{RestRoute.CheckId(channelId)}/threads", request, ct);
     }
 
     /// <inheritdoc cref="CreateThreadAsync(string, string, bool, int?, CancellationToken)"/>
@@ -58,7 +58,7 @@ public sealed partial class DiscordBot
     public Task<DiscordChannel?> CreateThreadFromMessageAsync(string channelId, string messageId, string name, int? autoArchiveMinutes = null, CancellationToken ct = default)
     {
         StartThreadRequest request = new() { name = name, auto_archive_duration = autoArchiveMinutes };
-        return _rest.PostAsync<DiscordChannel>($"/channels/{channelId}/messages/{messageId}/threads", request, ct);
+        return _rest.PostAsync<DiscordChannel>($"/channels/{RestRoute.CheckId(channelId)}/messages/{RestRoute.CheckId(messageId)}/threads", request, ct);
     }
 
     /// <inheritdoc cref="CreateThreadFromMessageAsync(string, string, string, int?, CancellationToken)"/>
@@ -71,7 +71,7 @@ public sealed partial class DiscordBot
     /// Example: await bot.CreateForumPostAsync(forumId, "Patch notes", new MessageBuilder().WithContent("Version 2 is out!"));
     /// </summary>
     public Task<DiscordMessage?> CreateForumPostAsync(string channelId, string title, MessageBuilder message, int? autoArchiveMinutes = null, CancellationToken ct = default)
-        => PostForumThreadAsync(channelId, title, message.Build(), message.GetFiles(), autoArchiveMinutes, ct);
+        => PostForumThreadAsync(RestRoute.CheckId(channelId), title, message.Build(), message.GetFiles(), autoArchiveMinutes, ct);
 
     /// <inheritdoc cref="CreateForumPostAsync(string, string, MessageBuilder, int?, CancellationToken)"/>
     public Task<DiscordMessage?> CreateForumPostAsync(ulong channelId, string title, MessageBuilder message, int? autoArchiveMinutes = null, CancellationToken ct = default)
@@ -96,11 +96,11 @@ public sealed partial class DiscordBot
             }
         };
 
-        string route = $"/channels/{channelId}/threads";
+        string route = $"/channels/{RestRoute.CheckId(channelId)}/threads";
         ForumPostResponse? response = files is { Count: > 0 }
             ? await _rest.PostMultipartAsync<ForumPostResponse>(route, request, files, ct).ConfigureAwait(false)
             : await _rest.PostAsync<ForumPostResponse>(route, request, ct).ConfigureAwait(false);
-        return response?.message;
+        return ContextOperations.Bind(response?.message);
     }
 
     /// <summary>
@@ -112,8 +112,23 @@ public sealed partial class DiscordBot
     public async Task<IEnumerable<DiscordChannel>> GetArchivedThreadsAsync(string channelId, bool isPrivate = false, CancellationToken ct = default)
     {
         string kind = isPrivate ? "private" : "public";
-        ThreadListResponse? response = await _rest.GetAsync<ThreadListResponse>($"/channels/{channelId}/threads/archived/{kind}", ct).ConfigureAwait(false);
-        return response?.threads ?? [];
+        ThreadListResponse? response = await _rest.GetAsync<ThreadListResponse>($"/channels/{RestRoute.CheckId(channelId)}/threads/archived/{kind}", ct).ConfigureAwait(false);
+        return ContextOperations.Bind(Present(response?.threads));
+    }
+
+    /// <summary>
+    /// The entries of a reply's list, without nulls; an empty list when the reply had none. The serializer doesn't
+    /// enforce the reply models' non-null fields, so a reply's "list": null or a null entry is checked here.
+    /// </summary>
+    private static T[] Present<T>(T?[]? items) where T : class
+    {
+        if (items is null) return [];
+        List<T> present = new(items.Length);
+        foreach (T? item in items)
+        {
+            if (item is not null) present.Add(item);
+        }
+        return [.. present];
     }
 
     /// <inheritdoc cref="GetArchivedThreadsAsync(string, bool, CancellationToken)"/>
@@ -126,8 +141,8 @@ public sealed partial class DiscordBot
     /// </summary>
     public async Task<IEnumerable<DiscordChannel>> GetActiveThreadsAsync(string guildId, CancellationToken ct = default)
     {
-        ThreadListResponse? response = await _rest.GetAsync<ThreadListResponse>($"/guilds/{guildId}/threads/active", ct).ConfigureAwait(false);
-        return response?.threads ?? [];
+        ThreadListResponse? response = await _rest.GetAsync<ThreadListResponse>($"/guilds/{RestRoute.CheckId(guildId)}/threads/active", ct).ConfigureAwait(false);
+        return ContextOperations.Bind(Present(response?.threads));
     }
 
     /// <inheritdoc cref="GetActiveThreadsAsync(string, CancellationToken)"/>
@@ -150,9 +165,9 @@ public sealed partial class DiscordBot
     {
         CreateMessageRequest request = new()
         {
-            message_reference = new MessageReference { type = ForwardReferenceType, channel_id = fromChannelId, message_id = messageId }
+            message_reference = new MessageReference { type = ForwardReferenceType, channel_id = RestRoute.CheckId(fromChannelId), message_id = RestRoute.CheckId(messageId) }
         };
-        return _rest.PostAsync<DiscordMessage>($"/channels/{toChannelId}/messages", request, ct);
+        return _rest.PostAsync<DiscordMessage>($"/channels/{RestRoute.CheckId(toChannelId)}/messages", request, ct);
     }
 
     /// <inheritdoc cref="ForwardMessageAsync(string, string, string, CancellationToken)"/>
@@ -172,7 +187,7 @@ public sealed partial class DiscordBot
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, 25);
 
-        string route = $"/guilds/{guildId}/messages/search?content={Uri.EscapeDataString(content)}&limit={limit}";
+        string route = $"/guilds/{RestRoute.CheckId(guildId)}/messages/search?content={Uri.EscapeDataString(content)}&limit={limit}";
         for (int attempt = 0; ; attempt++)
         {
             MessageSearchResponse? response = await _rest.GetAsync<MessageSearchResponse>(route, ct).ConfigureAwait(false);
@@ -181,13 +196,19 @@ public sealed partial class DiscordBot
             if (response?.messages is not null)
             {
                 // Each result is an array that holds the matching message
-                return response.messages.Where(static hit => hit.Length > 0).Select(static hit => hit[0]).ToArray();
+                // A hit that is null or empty, or whose message is null, is skipped
+                return ContextOperations.Bind(response.messages.Where(static hit => hit is { Length: > 0 } && hit[0] is not null).Select(static hit => hit[0]).ToArray());
             }
 
-            if (response?.retry_after is null || attempt == SearchIndexRetries) return [];
-            await Task.Delay(TimeSpan.FromSeconds(Math.Max(response.retry_after.Value, 1)), ct).ConfigureAwait(false);
+            // A wait that is negative or not a number counts as missing; a long one is kept to the hour a REST wait can be
+            if (response?.retry_after is not { } retryAfter || !double.IsFinite(retryAfter) || retryAfter < 0 || attempt == SearchIndexRetries) return [];
+            await Task.Delay(SearchRetryDelay(retryAfter), _time, ct).ConfigureAwait(false);
         }
     }
+
+    /// <summary>How long a search waits for Discord to finish indexing: Discord's figure kept between 1 second and the hour a REST wait can be.</summary>
+    internal static TimeSpan SearchRetryDelay(double retryAfterSeconds)
+        => TimeSpan.FromSeconds(Math.Clamp(retryAfterSeconds, 1, RateLimitBucket.MaxWaitSeconds));
 
     /// <inheritdoc cref="SearchMessagesAsync(string, string, int, CancellationToken)"/>
     public Task<IEnumerable<DiscordMessage>> SearchMessagesAsync(ulong guildId, string content, int limit = 25, CancellationToken ct = default)
@@ -200,31 +221,46 @@ public sealed partial class DiscordBot
     /// Example: await bot.EndPollAsync(channelId, messageId);
     /// </summary>
     public Task<DiscordMessage?> EndPollAsync(string channelId, string messageId, CancellationToken ct = default)
-        => _rest.PostAsync<DiscordMessage>($"/channels/{channelId}/polls/{messageId}/expire", EmptyPayload.Instance, ct);
+        => _rest.PostAsync<DiscordMessage>($"/channels/{RestRoute.CheckId(channelId)}/polls/{RestRoute.CheckId(messageId)}/expire", EmptyPayload.Instance, ct);
 
     /// <inheritdoc cref="EndPollAsync(string, string, CancellationToken)"/>
     public Task<DiscordMessage?> EndPollAsync(ulong channelId, ulong messageId, CancellationToken ct = default)
         => EndPollAsync(ToId(channelId), ToId(messageId), ct);
 
+    /// <summary>The most pages of voters read for one answer: 100,000 pages of 100, 10 million voters.</summary>
+    internal const int MaxPollVoterPages = 100_000;
+
     /// <summary>
-    /// Gets everyone who voted for a poll answer.
+    /// Gets everyone who voted for a poll answer. Reading stops at a page that ends on the cursor it was asked with (a
+    /// well-behaved server always moves on) and after 100,000 pages of 100; what was read until then is returned.
     /// Example: var voters = await bot.GetPollVotersAsync(channelId, messageId, answerId);
     /// </summary>
     public async Task<IEnumerable<DiscordUser>> GetPollVotersAsync(string channelId, string messageId, int answerId, CancellationToken ct = default)
     {
+        RestRoute.CheckId(channelId);
+        RestRoute.CheckId(messageId);
         const int pageSize = 100;
         List<DiscordUser> all = [];
         ulong? after = null;
-        while (true)
+        for (int pages = 0; pages < MaxPollVoterPages; pages++)
         {
             string route = $"/channels/{channelId}/polls/{messageId}/answers/{answerId}?limit={pageSize}" + (after is null ? string.Empty : $"&after={after}");
             PollVotersResponse? page = await _rest.GetAsync<PollVotersResponse>(route, ct).ConfigureAwait(false);
-            if (page is null) return all;
+            // "users": null or null entries in a reply: what is there is read, and a page without a voter is the end
+            if (page?.users is not { } listed) return all;
+            DiscordUser[] users = Present(listed);
+            if (users.Length > 0 && after is { } cursor && users[^1].Id == cursor)
+            {
+                _logger.Log(LogLevel.Warning, $"Poll voters of message {messageId}: a page didn't move on from the one before, so reading stopped.");
+                return all;
+            }
 
-            all.AddRange(page.users);
-            if (page.users.Length < pageSize) return all;
-            after = page.users[^1].Id;
+            all.AddRange(ContextOperations.Bind(users));
+            if (listed.Length < pageSize || users.Length == 0) return all;
+            after = users[^1].Id;
         }
+        _logger.Log(LogLevel.Warning, $"Poll voters of message {messageId}: stopped after {MaxPollVoterPages} pages.");
+        return all;
     }
 
     /// <inheritdoc cref="GetPollVotersAsync(string, string, int, CancellationToken)"/>
@@ -245,12 +281,12 @@ public sealed partial class DiscordBot
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, 1000);
 
-        string route = $"/guilds/{guildId}/members/search?query={Uri.EscapeDataString(query)}&limit={limit}";
+        string route = $"/guilds/{RestRoute.CheckId(guildId)}/members/search?query={Uri.EscapeDataString(query)}&limit={limit}";
         DiscordMember[] members = await _rest.GetAsync<DiscordMember[]>(route, ct).ConfigureAwait(false) ?? [];
         if (members.Length == 0) return members;
 
         ulong id = ulong.Parse(guildId, CultureInfo.InvariantCulture);
-        DiscordGuild guild = _cache.TryGetGuild(id, out DiscordGuild cached) ? cached : new DiscordGuild { Id = id, Name = string.Empty };
+        DiscordGuild guild = GuildOrStandIn(id);
         foreach (DiscordMember member in members)
             member.Guild = guild;
         return members;
@@ -275,6 +311,7 @@ public sealed partial class DiscordBot
     /// <param name="reason">Reason shown in the audit log</param>
     public async Task<BulkBanResult?> BulkBanAsync(string guildId, IEnumerable<ulong> userIds, int? deleteMessageSeconds = null, CancellationToken ct = default, string? reason = null)
     {
+        RestRoute.CheckId(guildId);
         ArgumentNullException.ThrowIfNull(userIds);
         // Bulk work waits behind calls people are waiting for
         using IDisposable priority = Traffic.UsePriority(RestPriority.Low);
@@ -335,7 +372,9 @@ public sealed partial class DiscordBot
 
         var application = await GetApplicationInfoAsync(ct).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Couldn't read the application's ID from Discord.");
-        _applicationId = application.Id;
+        // It goes into routes, so a reply that isn't an ID (from a custom address, say) is refused here
+        _applicationId = RestRoute.CheckId(application.Id);
+        Traffic.ApplicationId = ulong.Parse(_applicationId, NumberStyles.None, CultureInfo.InvariantCulture);
         return _applicationId;
     }
 
@@ -355,13 +394,15 @@ public sealed partial class DiscordBot
     /// Example: await bot.CreateApplicationEmojiAsync("party", "data:image/png;base64,...");
     /// </summary>
     /// <param name="name">Emoji name</param>
-    /// <param name="imageBase64">The image as a base64 data URI</param>
+    /// <param name="imageBase64">The image, as base64 (PNG, JPEG, GIF, WebP or AVIF; the data URI is built for you) or as a data URI such as "data:image/png;base64,..."</param>
     /// <param name="ct">Cancellation token</param>
     public async Task<DiscordEmoji?> CreateApplicationEmojiAsync(string name, string imageBase64, CancellationToken ct = default)
     {
         string applicationId = await GetApplicationIdAsync(ct).ConfigureAwait(false);
-        CreateEmojiRequest request = new() { name = name, image = imageBase64 };
-        return await _rest.PostAsync<DiscordEmoji>($"/applications/{applicationId}/emojis", request, ct).ConfigureAwait(false);
+        CreateEmojiRequest request = new() { name = name, image = Core.ImageData.ToDataUri(imageBase64, nameof(imageBase64), emoji: true) };
+        DiscordEmoji? created = await _rest.PostAsync<DiscordEmoji>($"/applications/{applicationId}/emojis", request, ct).ConfigureAwait(false);
+        Hosting?.EmojisChanged(); // hosted clients see the change at once
+        return created;
     }
 
     /// <summary>
@@ -370,9 +411,12 @@ public sealed partial class DiscordBot
     /// </summary>
     public async Task<DiscordEmoji?> ModifyApplicationEmojiAsync(string emojiId, string name, CancellationToken ct = default)
     {
+        RestRoute.CheckId(emojiId);
         string applicationId = await GetApplicationIdAsync(ct).ConfigureAwait(false);
         ModifyEmojiRequest request = new() { name = name };
-        return await _rest.PatchAsync<DiscordEmoji>($"/applications/{applicationId}/emojis/{emojiId}", request, ct).ConfigureAwait(false);
+        DiscordEmoji? changed = await _rest.PatchAsync<DiscordEmoji>($"/applications/{applicationId}/emojis/{emojiId}", request, ct).ConfigureAwait(false);
+        Hosting?.EmojisChanged(); // hosted clients see the change at once
+        return changed;
     }
 
     /// <summary>
@@ -381,8 +425,10 @@ public sealed partial class DiscordBot
     /// </summary>
     public async Task DeleteApplicationEmojiAsync(string emojiId, CancellationToken ct = default)
     {
+        RestRoute.CheckId(emojiId);
         string applicationId = await GetApplicationIdAsync(ct).ConfigureAwait(false);
         await _rest.DeleteAsync($"/applications/{applicationId}/emojis/{emojiId}", ct).ConfigureAwait(false);
+        Hosting?.EmojisChanged(); // hosted clients see the change at once
     }
 
     // ---- Thread, pin and gateway limit events ----
@@ -414,22 +460,31 @@ public sealed partial class DiscordBot
     }
 
     /// <summary>
-    /// A dropped member request would leave the guild's member list incomplete, so it's sent again
-    /// after the wait Discord asks for.
+    /// The library's own member request (the full list it asks for when a guild arrives) would leave the guild's member
+    /// list incomplete if it were dropped, so it's sent again after the wait Discord asks for. Only that one: a member
+    /// request the app sent itself (SendRawAsync) or a hosted client's is only reported, never repeated as a request
+    /// for the whole list. The library's request is the one still waiting for its chunks for that guild.
     /// </summary>
     private void OnGatewayRateLimited(object? sender, GatewayRateLimitedEvent e)
     {
         _logger.Log(LogLevel.Warning, $"Gateway rate limited opcode {e.Opcode}. Retry after {e.RetryAfter.TotalSeconds:F1}s.");
         DiscordEvents.RaiseGatewayRateLimited(this, e);
 
-        if (e.Opcode != GatewayClient.RequestGuildMembersOpcode || e.GuildId is not ulong guildId || sender is not GatewayClient gateway)
+        if (e.Opcode != GatewayClient.RequestGuildMembersOpcode || e.GuildId is not ulong guildId || sender is not GatewayClient gateway
+            || !_pendingMemberChunks.ContainsKey(guildId))
             return;
 
+        // The wait comes from the gateway: kept between 0 and the hour a REST wait can be, so a bad value can't throw or stall
+        TimeSpan maxWait = TimeSpan.FromSeconds(RateLimitBucket.MaxWaitSeconds);
+        TimeSpan wait = e.RetryAfter < TimeSpan.Zero ? TimeSpan.Zero : e.RetryAfter > maxWait ? maxWait : e.RetryAfter;
         TrackBackgroundTask(async () =>
         {
-            await Task.Delay(e.RetryAfter, _cts.Token).ConfigureAwait(false);
-            _stats.OnGatewaySend(guildId);
-            await gateway.RequestGuildMembersAsync(ToId(guildId), _cts.Token).ConfigureAwait(false);
+            await Task.Delay(wait, StopToken).ConfigureAwait(false);
+            // Not when the request's wait for chunks ended meanwhile (its chunks came, or it timed out)
+            if (!_pendingMemberChunks.TryGetValue(guildId, out int request)) return;
+            // Counted once it went out: a request the connection couldn't send isn't a send
+            if (await gateway.RequestGuildMembersAsync(ToId(guildId), MemberRequestNonce(request), StopToken).ConfigureAwait(false))
+                _stats.OnGatewaySend(guildId);
         }, "member request retry");
     }
 }

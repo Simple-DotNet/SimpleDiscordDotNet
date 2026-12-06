@@ -10,13 +10,19 @@ namespace SimpleDiscordNet.Commands;
 [AttributeUsage(AttributeTargets.Method, AllowMultiple = true)]
 public class ComponentHandlerAttribute : Attribute
 {
-    /// <summary>The custom_id to match (exact or as a prefix).</summary>
+    /// <summary>
+    /// The custom_id to match (exact or as a prefix), 1 to 100 characters as Discord allows. It can't start with
+    /// "sdn~", which the library's own interactive buttons use (ChooseAsync, ConfirmAsync, PaginateAsync).
+    /// </summary>
     public string CustomId { get; }
 
     /// <summary>When true, matches any interaction whose custom_id starts with <see cref="CustomId"/>.</summary>
     public bool Prefix { get; }
 
-    /// <summary>When set, only matches interactions of this component type. Null matches all types.</summary>
+    /// <summary>
+    /// The one component type this handler matches, set by the typed attributes such as [ButtonHandler]. Null, as on
+    /// [ComponentHandler] itself, matches every component type and submitted modals.
+    /// </summary>
     public ComponentType? ComponentType { get; set; }
 
     public ComponentHandlerAttribute(string customId, bool prefix = false)

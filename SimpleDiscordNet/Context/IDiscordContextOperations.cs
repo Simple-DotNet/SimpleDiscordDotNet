@@ -4,8 +4,10 @@ using SimpleDiscordNet.Primitives;
 namespace SimpleDiscordNet.Context;
 
 /// <summary>
-/// Safe subset of bot operations available through DiscordContext.
-/// Only includes messaging and read-only operations - no lifecycle or configuration methods.
+/// The bot operations available through DiscordContext and the entity helpers. They act on Discord with the bot's
+/// permissions and include changes, not only reads: sending and deleting messages, creating, changing and deleting
+/// channels, changing roles and permission overwrites, timing out, kicking and banning members (one at a time or in
+/// bulk), and changing the bot's own user. There are no lifecycle or configuration methods (start, stop, options).
 /// </summary>
 public interface IDiscordContextOperations
 {
@@ -150,7 +152,7 @@ public interface IDiscordContextOperations
     Task<DiscordMessage?> SendDMAsync(ulong userId, string content, EmbedBuilder? embed = null, CancellationToken ct = default);
 
     /// <summary>
-    /// Modifies the bot's own username and/or avatar.
+    /// Modifies the bot's own username and/or avatar. The avatar is base64 (PNG, JPEG or GIF) or a data URI; a URL is refused.
     /// </summary>
     Task<DiscordUser?> ModifyCurrentUserAsync(string? username = null, string? avatarBase64 = null, CancellationToken ct = default);
 

@@ -7,7 +7,11 @@ using Xunit;
 
 namespace SimpleDiscordNet.Tests;
 
-/// <summary>Attribute code added while running (Quasar's plugins), a bot for one named server, and handlers in raw mode.</summary>
+/// <summary>
+/// Attribute code added while running (Quasar's plugins), a bot for one named server, and handlers in raw mode.
+/// Runs alone: it adds to the process-wide GeneratedRegistry, and interactions raise the static DiscordEvents.
+/// </summary>
+[Collection(nameof(StaticEventsCollection))]
 public class RuntimeCommandLoadingTests
 {
     private sealed class LateProvider(string name) : IGeneratedManifestProvider
@@ -105,11 +109,34 @@ public class RuntimeCommandLoadingTests
     }
 
     [Fact]
-    public void Handlers_can_be_mapped_in_raw_mode()
+    public async Task Handlers_can_be_mapped_in_raw_mode_and_run_from_the_gateway()
     {
+        // Raw mode runs handlers too (decided 2026-12-05)
+        using RestFixture rest = new();
         using DiscordBot bot = DiscordBot.NewBuilder().WithToken("x").WithRawMode().Build();
+        CoreReflection.UseStubRest(bot, rest);
+        TaskCompletionSource<string> commandRan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<string> buttonRan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using IDisposable command = bot.MapCommand("ping", (ctx, _) =>
+        {
+            commandRan.TrySetResult(ctx.InteractionId);
+            return ValueTask.CompletedTask;
+        }, autoDefer: false);
+        using IDisposable button = bot.MapComponent("vote:", (ctx, _) =>
+        {
+            buttonRan.TrySetResult(ctx.InteractionId);
+            return ValueTask.CompletedTask;
+        }, autoDefer: false);
 
-        using IDisposable command = bot.MapCommand("ping", static (_, _) => ValueTask.CompletedTask);
-        using IDisposable button = bot.MapComponent("vote:", static (_, _) => ValueTask.CompletedTask);
+        // Interactions arrive as Discord sends them, through the raw-mode gateway the bot made
+        Gateway.GatewayClient gateway = Assert.IsType<Gateway.GatewayClient>(CoreReflection.Field(bot, "_gateway"));
+        Assert.True(gateway.RawMode);
+        gateway.HandleDispatch("INTERACTION_CREATE", Json.Parse(
+            $$$"""{"id":"11","token":"t","application_id":"900","type":2,"guild_id":"3","channel_id":"4","member":{{{Json.Member}}},"data":{"id":"55","name":"ping","type":1}}"""));
+        gateway.HandleDispatch("INTERACTION_CREATE", Json.Parse(
+            $$$"""{"id":"12","token":"t","application_id":"900","type":3,"guild_id":"3","channel_id":"4","member":{{{Json.Member}}},"data":{"custom_id":"vote:1","component_type":2}}"""));
+
+        Assert.Equal("11", await commandRan.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal("12", await buttonRan.Task.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 }

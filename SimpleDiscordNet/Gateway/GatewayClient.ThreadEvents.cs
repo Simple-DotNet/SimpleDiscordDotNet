@@ -36,7 +36,7 @@ internal sealed partial class GatewayClient
                 LastPinTimestamp = DateTimeOffset.TryParse(lastPin, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset timestamp) ? timestamp : null
             });
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitThreadMemberUpdate(JsonElement data)
@@ -50,7 +50,7 @@ internal sealed partial class GatewayClient
                 UserId = GetIdOrZero(data, "user_id")
             });
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitThreadMembersUpdate(JsonElement data)
@@ -70,7 +70,7 @@ internal sealed partial class GatewayClient
                 RemovedUserIds = ParseIdArray(data, "removed_member_ids")
             });
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitThreadListSync(JsonElement data)
@@ -85,15 +85,18 @@ internal sealed partial class GatewayClient
                 Threads = ParseChannels(data, "threads", guildId) ?? []
             });
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     private void TryEmitGatewayRateLimited(JsonElement data)
     {
         try
         {
+            // Kept in the range REST waits use (0 to an hour): a huge value would overflow TimeSpan and lose the event,
+            // and a negative one would make the member request retry throw. Negative or not finite counts as missing.
             double seconds = data.TryGetProperty("retry_after", out JsonElement retryAfter) && retryAfter.ValueKind == JsonValueKind.Number
-                ? retryAfter.GetDouble()
+                && retryAfter.TryGetDouble(out double asked) && double.IsFinite(asked) && asked >= 0
+                ? Math.Min(asked, Rest.RateLimitBucket.MaxWaitSeconds)
                 : 0;
 
             GatewayRateLimited?.Invoke(this, new GatewayRateLimitedEvent
@@ -103,7 +106,7 @@ internal sealed partial class GatewayClient
                 GuildId = data.TryGetProperty("meta", out JsonElement meta) && meta.ValueKind == JsonValueKind.Object ? GetIdOrNull(meta, "guild_id") : null
             });
         }
-        catch (Exception ex) { Error?.Invoke(this, ex); }
+        catch (Exception ex) { RaiseError(ex); }
     }
 
     /// <summary>

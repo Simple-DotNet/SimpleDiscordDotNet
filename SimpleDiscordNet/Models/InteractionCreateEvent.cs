@@ -46,6 +46,10 @@ public sealed record InteractionCreateEvent
 
     [System.Text.Json.Serialization.JsonIgnore]
     internal Commands.NamedIdLists? UserLists { get; init; }
+
+    // The bot that received this interaction, so its handler classes are that bot's own. Set by the bot.
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal DiscordBot? Bot { get; init; }
 }
 
 public sealed record ApplicationCommandData
@@ -63,6 +67,22 @@ public sealed record ApplicationCommandData
     public string? TargetId { get; init; }
     // Users, members, roles, channels, messages and attachments referenced by this command
     public ResolvedData? Resolved { get; init; }
+
+    /// <summary>
+    /// The command's type as Discord sent it: 1 a slash command, 2 a user command, 3 a message command; 0 when it
+    /// wasn't read. See <see cref="CommandType"/> for the type worked out when it is 0.
+    /// </summary>
+    public int Type { get; init; }
+
+    /// <summary>
+    /// The command's type: <see cref="Type"/> when Discord sent it, otherwise worked out from the target: no target is
+    /// a slash command (1), a target in the resolved messages a message command (3), any other target a user command (2).
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int CommandType => Type > 0 ? Type
+        : TargetId is null ? 1
+        : Resolved?.Messages?.ContainsKey(TargetId) == true ? 3
+        : 2;
 }
 
 public sealed record InteractionOption
@@ -105,6 +125,11 @@ public sealed record ModalSubmitData
 
     /// <summary>Discord's data for uploaded files and chosen entities.</summary>
     public ResolvedData? Resolved { get; init; }
+
+    /// <summary>
+    /// The ID of the message whose button or select menu opened the form, or null when a slash or menu command opened it.
+    /// </summary>
+    public string? MessageId { get; init; }
 }
 
 public sealed record TextInputValue

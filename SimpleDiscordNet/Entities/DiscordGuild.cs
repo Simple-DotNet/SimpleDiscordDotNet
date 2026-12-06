@@ -220,17 +220,28 @@ public sealed class DiscordGuild
     /// </summary>
     public bool IsPartnered => HasFeature("PARTNERED");
 
-    /// <summary>
-    /// Gets all members in this guild from cache.
-    /// Returns an empty list if no members are cached.
-    /// </summary>
-    public IReadOnlyList<DiscordMember> Members => Context.DiscordContext.GetMembersInGuild(Id);
+    /// <summary>The bot that produced this guild, or null for one the app built itself.</summary>
+    internal Context.DiscordContextOperations? Origin;
 
     /// <summary>
-    /// Gets all channels in this guild from cache.
-    /// Returns an empty list if no channels are cached.
+    /// The operations the helpers below use: the bot that produced this guild, and only for a guild the app built
+    /// itself, DiscordContext.Operations.
     /// </summary>
-    public IReadOnlyList<DiscordChannel> Channels => Context.DiscordContext.GetChannelsInGuild(Id);
+    private Context.IDiscordContextOperations Operations => Origin ?? Context.DiscordContext.Operations;
+
+    /// <summary>
+    /// Gets all members in this guild from the cache of the bot that produced it (DiscordContext's for a guild the
+    /// app built itself). Returns an empty list if no members are cached.
+    /// </summary>
+    public IReadOnlyList<DiscordMember> Members
+        => Origin?.Cache is { } cache ? cache.GetLiveMembers(Id)?.ToArray() ?? [] : Context.DiscordContext.GetMembersInGuild(Id);
+
+    /// <summary>
+    /// Gets all channels in this guild from the cache of the bot that produced it (DiscordContext's for a guild the
+    /// app built itself). Returns an empty list if no channels are cached.
+    /// </summary>
+    public IReadOnlyList<DiscordChannel> Channels
+        => Origin?.Cache is { } cache ? cache.GetLiveChannels(Id)?.ToArray() ?? [] : Context.DiscordContext.GetChannelsInGuild(Id);
 
     /// <summary>
     /// Creates a new channel in this guild.
@@ -238,28 +249,28 @@ public sealed class DiscordGuild
     /// Example: await guild.CreateChannelAsync("general", ChannelType.GuildText, category);
     /// </summary>
     public Task<DiscordChannel?> CreateChannelAsync(string name, ChannelType type, DiscordChannel? parent = null, ChannelPermissionOverwrite[]? permissionOverwrites = null, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.CreateChannelAsync(Id, name, type, parent?.Id.ToString(CultureInfo.InvariantCulture), permissionOverwrites, ct);
+        => Operations.CreateChannelAsync(Id, name, type, parent?.Id.ToString(CultureInfo.InvariantCulture), permissionOverwrites, ct);
 
     /// <summary>
     /// Creates a new category in this guild.
     /// Example: await guild.CreateCategoryAsync("General Channels");
     /// </summary>
     public Task<DiscordChannel?> CreateCategoryAsync(string name, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.CreateChannelAsync(Id, name, ChannelType.GuildCategory, ct: ct);
+        => Operations.CreateChannelAsync(Id, name, ChannelType.GuildCategory, ct: ct);
 
     /// <summary>
     /// Finds members whose username or nickname starts with the query.
     /// Example: var members = await guild.SearchMembersAsync("sam");
     /// </summary>
     public Task<IEnumerable<DiscordMember>> SearchMembersAsync(string query, int limit = 100, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.SearchMembersAsync(Id, query, limit, ct);
+        => Operations.SearchMembersAsync(Id, query, limit, ct);
 
     /// <summary>
     /// Searches this guild's messages. Needs the Read Message History permission and the Message Content intent.
     /// Example: var results = await guild.SearchMessagesAsync("release notes");
     /// </summary>
     public Task<IEnumerable<DiscordMessage>> SearchMessagesAsync(string content, int limit = 25, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.SearchMessagesAsync(Id, content, limit, ct);
+        => Operations.SearchMessagesAsync(Id, content, limit, ct);
 
     /// <summary>
     /// Bans many users with as few requests as possible, in batches of 200. Requires the Ban Members and Manage Guild permissions.
@@ -270,12 +281,12 @@ public sealed class DiscordGuild
     /// <param name="ct">Cancellation token</param>
     /// <param name="reason">Reason shown in the audit log</param>
     public Task<BulkBanResult?> BulkBanAsync(IEnumerable<ulong> userIds, int? deleteMessageSeconds = null, CancellationToken ct = default, string? reason = null)
-        => Context.DiscordContext.Operations.BulkBanAsync(Id, userIds, deleteMessageSeconds, ct, reason);
+        => Operations.BulkBanAsync(Id, userIds, deleteMessageSeconds, ct, reason);
 
     /// <summary>
     /// Gets this guild's active threads.
     /// Example: foreach (var thread in await guild.GetActiveThreadsAsync()) { }
     /// </summary>
     public Task<IEnumerable<DiscordChannel>> GetActiveThreadsAsync(CancellationToken ct = default)
-        => Context.DiscordContext.Operations.GetActiveThreadsAsync(Id, ct);
+        => Operations.GetActiveThreadsAsync(Id, ct);
 }

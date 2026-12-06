@@ -9,7 +9,11 @@ public sealed class DiscordRole
 
     /// <summary>
     /// The guild this role belongs to.
-    /// Note: Populated after deserialization as Discord's role API doesn't include guild in JSON.
+    /// Note: Populated after deserialization as Discord's role API doesn't include guild in JSON. It is the bot's cached
+    /// server, or, when that server isn't cached, an empty stand-in server (only its ID set) bound to the bot that read the
+    /// role. A role of a server that a read returned without keeping it (a server this process doesn't run) has that
+    /// returned server, bound to the bot, as its Guild. In raw mode it is null: there is no server entity there, as for
+    /// other entities.
     /// </summary>
     [JsonIgnore]
     public DiscordGuild Guild { get; internal set; } = null!;

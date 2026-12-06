@@ -1,6 +1,3 @@
-using System.Diagnostics;
-using System.Net;
-using System.Net.Sockets;
 using SimpleDiscordNet.Sharding;
 using SimpleDiscordNet.Sharding.Models;
 using Xunit;
@@ -123,89 +120,67 @@ public class ShardUrlTests
     }
 
     [Fact]
-    public void Listener_prefix_ends_with_one_slash()
+    public async Task Cluster_servers_take_http_addresses_with_or_without_the_slash_and_refuse_https()
     {
-        Assert.Equal("http://+:8080/", ShardUrl.ToListenerPrefix("http://+:8080"));
+        using ShardHttpServer withSlash = new("http://127.0.0.1:0/", Cluster.Secret);
+        using ShardHttpServer without = new("http://127.0.0.1:0", Cluster.Secret);
+        foreach (ShardHttpServer server in new[] { withSlash, without })
+        {
+            server.Map("GET", "/health", r => server.RespondAsync(r, 200, new SuccessResponse { success = true }));
+            server.Start();
+        }
+
+        // Both answer a signed call: the address form made no difference to where they listen or what they serve
+        using ShardHttpClient client = new(Cluster.Secret);
+        foreach (ShardHttpServer server in new[] { withSlash, without })
+            Assert.True((await client.GetAsync<SuccessResponse>($"http://127.0.0.1:{server.Port}/health", TimeSpan.FromSeconds(10)))!.success);
+
+        Assert.Throws<ArgumentException>(() => new ShardHttpServer("https://+:8443/", Cluster.Secret));
     }
 }
 
 public class IdentifyRateLimiterTests
 {
-    private static async Task<long> TimeAsync(IdentifyRateLimiter limiter, int shardId)
-    {
-        Stopwatch stopwatch = Stopwatch.StartNew();
-        await limiter.WaitAsync(shardId, CancellationToken.None);
-        return stopwatch.ElapsedMilliseconds;
-    }
-
+    // A manual clock (monotonic and wall time move only when the test moves them), so no test depends on how fast it runs
     [Fact]
-    public async Task First_identify_does_not_wait()
+    public void First_identify_does_not_wait()
     {
-        Assert.True(await TimeAsync(new IdentifyRateLimiter(1), 0) < 500);
+        Stage2SplitClock time = new();
+        Task first = new IdentifyRateLimiter(1, time).WaitAsync(0, CancellationToken.None);
+
+        Assert.True(first.IsCompletedSuccessfully);
+        Assert.Equal(0, time.PendingTimers);
     }
 
     [Fact]
     public async Task Shards_in_different_buckets_identify_together()
     {
-        IdentifyRateLimiter limiter = new(maxConcurrency: 2);
+        Stage2SplitClock time = new();
+        IdentifyRateLimiter limiter = new(maxConcurrency: 2, time);
         await limiter.WaitAsync(0, CancellationToken.None);
 
-        Assert.True(await TimeAsync(limiter, 1) < 500);
+        Task other = limiter.WaitAsync(1, CancellationToken.None);
+
+        Assert.True(other.IsCompletedSuccessfully);
+        Assert.Equal(0, time.PendingTimers);
     }
 
     [Fact]
     public async Task Shards_in_the_same_bucket_are_spaced_out()
     {
-        DiscordTime time = new();
+        Stage2SplitClock time = new();
         IdentifyRateLimiter limiter = new(maxConcurrency: 1, time);
         await limiter.WaitAsync(0, CancellationToken.None);
 
         Task second = limiter.WaitAsync(1, CancellationToken.None);
-        await Task.Delay(50);
+        // It parks on a timer of the manual clock, which doesn't move until the test moves it: so it can't have gone through
+        await Cluster.WaitUntilAsync(() => second.IsCompleted || time.PendingTimers == 1, TimeSpan.FromSeconds(5), () => $"{time.PendingTimers} timers");
         Assert.False(second.IsCompleted);
 
-        time.Advance(TimeSpan.FromSeconds(5));
-        await second.WaitAsync(TimeSpan.FromSeconds(2));
-    }
-
-    // A minimal manual clock: timers fire when the test advances time
-    private sealed class DiscordTime : TimeProvider
-    {
-        private readonly List<(DateTimeOffset Due, TimerCallback Callback, object? State)> _timers = [];
-        private DateTimeOffset _now = DateTimeOffset.UnixEpoch.AddYears(50);
-
-        public override DateTimeOffset GetUtcNow() => _now;
-
-        public void Advance(TimeSpan by)
-        {
-            _now += by;
-            List<(DateTimeOffset Due, TimerCallback Callback, object? State)> due;
-            lock (_timers)
-            {
-                due = _timers.Where(t => t.Due <= _now).ToList();
-                _timers.RemoveAll(t => t.Due <= _now);
-            }
-            foreach ((_, TimerCallback callback, object? state) in due)
-            {
-                callback(state);
-            }
-        }
-
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-        {
-            lock (_timers)
-            {
-                _timers.Add((_now + dueTime, callback, state));
-            }
-            return new NoOpTimer();
-        }
-
-        private sealed class NoOpTimer : ITimer
-        {
-            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
-            public void Dispose() { }
-            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-        }
+        time.Advance(TimeSpan.FromSeconds(4.9));
+        Assert.False(second.IsCompleted);
+        time.Advance(TimeSpan.FromSeconds(0.1));
+        await second.WaitAsync(TimeSpan.FromSeconds(10));
     }
 }
 

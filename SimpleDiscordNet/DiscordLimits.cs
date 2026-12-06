@@ -42,8 +42,9 @@ public static class DiscordLimits
     // ---- REST (developers/topics/rate-limits.mdx) ----
 
     /// <summary>
-    /// REST calls per second for one bot, across all routes. Interaction endpoints (command replies) don't count.
-    /// Going over gets 429 replies with X-RateLimit-Global.
+    /// REST calls per second for one bot (one token), across all routes and every process that runs it. Interaction
+    /// endpoints (command replies) don't count. Going over gets 429 replies with X-RateLimit-Global. With distributed
+    /// sharding the coordinator splits it between the processes by the shards each runs, so together they stay under it.
     /// </summary>
     public const int GlobalRequestsPerSecond = 50;
 

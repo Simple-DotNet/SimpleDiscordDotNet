@@ -16,6 +16,8 @@
         <InvariantGlobalization>true</InvariantGlobalization>
         <Configurations>Release;Debug</Configurations>
         <Platforms>x64</Platforms>
+        <!-- The generator's types in this program and in the library share names; this program's own are used, as in the tests -->
+        <NoWarn>$(NoWarn);CS0436</NoWarn>
     </PropertyGroup>
 
     <ItemGroup>

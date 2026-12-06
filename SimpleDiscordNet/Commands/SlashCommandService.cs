@@ -1,4 +1,5 @@
-﻿using System.Runtime.InteropServices;
+﻿using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 using SimpleDiscordNet.Logging;
 using SimpleDiscordNet.Models;
 using SimpleDiscordNet.Rest;
@@ -11,6 +12,8 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
     private readonly Dictionary<string, CommandHandler> _ungrouped = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, CommandHandler>> _grouped = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, Dictionary<string, CommandHandler>>> _subGrouped = new(StringComparer.Ordinal);
+    // Menu commands by kind and name, apart from slash commands: Discord keeps names per command type
+    private readonly Dictionary<(MenuCommandType Type, string Name), CommandHandler> _menus = [];
     private readonly CommandPermissionService? _permissionService = permissionService;
     // Commands can be added while running (an app that loads more attribute code later), so the tables are guarded
     private readonly Lock _gate = new();
@@ -69,6 +72,10 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
         lock (_gate)
         {
             RemoveSame(_ungrouped, manifest.Ungrouped);
+            foreach (((MenuCommandType Type, string Name) key, CommandHandler handler) in manifest.Menus)
+            {
+                if (_menus.TryGetValue(key, out CommandHandler? current) && ReferenceEquals(current, handler)) _menus.Remove(key);
+            }
             foreach ((string group, IReadOnlyDictionary<string, CommandHandler> subs) in manifest.Grouped)
             {
                 if (!_grouped.TryGetValue(group, out Dictionary<string, CommandHandler>? inner)) continue;
@@ -113,6 +120,8 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
     {
         foreach (var kv in manifest.Ungrouped)
             _ungrouped[kv.Key] = kv.Value;
+        foreach (var kv in manifest.Menus)
+            _menus[kv.Key] = kv.Value;
         foreach (var grp in manifest.Grouped)
         {
             if (!_grouped.TryGetValue(grp.Key, out Dictionary<string, CommandHandler>? inner))
@@ -147,30 +156,30 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
 
     public static ApplicationCommandDefinition[] GetDefinitions(ApplicationCommandDefinition[]? fromGenerator) => fromGenerator ?? [];
 
-    public async Task HandleAsync(InteractionCreateEvent e, RestClient rest, CancellationToken ct)
+    /// <summary>The private reply when no handler is found. It doesn't repeat what the user sent.</summary>
+    internal const string NotFoundMessage = "❌ This command isn't available right now.";
+
+    /// <summary>
+    /// The handler that runs for the interaction's command, found by the command's type and path: handlers added while
+    /// running first (the server's own, then those for every server), then attribute handlers. Autocomplete uses this
+    /// to run the same command's checks, however the command was registered.
+    /// </summary>
+    internal bool TryFind(string? guildId, ApplicationCommandData data, [MaybeNullWhen(false)] out CommandHandler handler)
     {
-        if (e.Data is not { } data)
-        {
-            logger.Log(LogLevel.Warning, "Interaction missing command data.");
-            return;
-        }
+        if (runtime is not null && !runtime.IsEmpty && runtime.TryGetCommand(guildId, data, out handler))
+            return true;
 
         string top = data.Name;
         string? group = data.SubcommandGroup;
         string? sub = data.Subcommand;
-
-        // Handlers added while running come first: the server's own, then those for every server
-        if (runtime is not null && !runtime.IsEmpty && runtime.TryGetCommand(e.GuildId, data, out CommandHandler mapped))
-        {
-            await InvokeGeneratedAsync(mapped, e, rest, ct, top, sub, group).ConfigureAwait(false);
-            return;
-        }
-
-        // Attribute handlers: found under the lock, run outside it
         CommandHandler? found = null;
         lock (_gate)
         {
-            if (group is not null && sub is not null)
+            if (RuntimeCommands.MenuType(data) is { } menu)
+            {
+                _menus.TryGetValue((menu, top), out found);
+            }
+            else if (group is not null && sub is not null)
             {
                 if (_subGrouped.TryGetValue(top, out Dictionary<string, Dictionary<string, CommandHandler>>? groupDict) &&
                     groupDict.TryGetValue(group, out Dictionary<string, CommandHandler>? subDict))
@@ -185,7 +194,23 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
                 _ungrouped.TryGetValue(top, out found);
             }
         }
-        if (found is not null)
+        handler = found;
+        return found is not null;
+    }
+
+    public async Task HandleAsync(InteractionCreateEvent e, RestClient rest, CancellationToken ct)
+    {
+        if (e.Data is not { } data)
+        {
+            logger.Log(LogLevel.Warning, "Interaction missing command data.");
+            return;
+        }
+
+        string top = data.Name;
+        string? group = data.SubcommandGroup;
+        string? sub = data.Subcommand;
+
+        if (TryFind(e.GuildId, data, out CommandHandler? found))
         {
             await InvokeGeneratedAsync(found, e, rest, ct, top, sub, sub is null ? null : group).ConfigureAwait(false);
             return;
@@ -194,13 +219,13 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
         string path = group is null
             ? (sub is null ? top : $"{top}/{sub}")
             : $"{top}/{group}/{sub}";
-        logger.Log(LogLevel.Warning, $"No generated handler found for command '{path}'. Ensure the source generator is referenced and attributes are correct.");
+        logger.Log(LogLevel.Warning, $"No generated handler found for command '{LogText.Body(path)}' (type {data.CommandType.ToString(System.Globalization.CultureInfo.InvariantCulture)}). Ensure the source generator is referenced and attributes are correct.");
 
-        // Send error response to Discord so it doesn't timeout
+        // Send error response to Discord so it doesn't timeout. The reply doesn't repeat the command's name: the log has it
         try
         {
             InteractionContext ctx = new InteractionContext(rest, e);
-            await ctx.RespondAsync($"❌ Command handler not found: `{path}`", null, true, ct: ct).ConfigureAwait(false);
+            await ctx.RespondAsync(NotFoundMessage, null, true, ct: ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -214,12 +239,15 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
         bool deferred = false;
         try
         {
-            ctx = new InteractionContext(rest, e);
+            ctx = new InteractionContext(rest, e) { Logger = logger };
 
-            // Check custom runtime permissions before execution
+            // Check custom runtime permissions before execution. Rules are kept per command type, like the commands
+            // themselves: a slash command's rules don't apply to a menu command of the same name
             if (_permissionService is not null)
             {
-                bool hasPermission = _permissionService.CheckPermission(e.GuildId, top, ctx);
+                bool hasPermission = e.Data?.CommandType is 2 or 3
+                    ? _permissionService.CheckPermission(e.GuildId, (MenuCommandType)e.Data.CommandType, top, ctx)
+                    : _permissionService.CheckPermission(e.GuildId, top, ctx);
                 if (!hasPermission)
                 {
                     logger.Log(LogLevel.Debug, $"User {e.Member?.User?.Id ?? e.Author?.Id} denied permission for command '{top}' in guild {e.GuildId}");
@@ -228,7 +256,11 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
                 }
             }
 
-            if (!await CommandChecks.PassAsync(handler.Checks, ctx, ct).ConfigureAwait(false))
+            // A check that has to wait (one that calls Discord) defers first, so the interaction keeps within Discord's
+            // 3 seconds for a first answer; a failure message then replaces the "thinking" message
+            InteractionContext deferring = ctx;
+            Func<Task>? deferFirst = handler.AutoDefer ? () => deferring.DeferAsync(ephemeral: handler.DeferEphemeral, ct) : null;
+            if (!await CommandChecks.PassAsync(handler.Checks, ctx, ct, deferFirst).ConfigureAwait(false))
                 return;
 
             if (handler.AutoDefer)
@@ -246,13 +278,14 @@ internal sealed class SlashCommandService(NativeLogger logger, CommandPermission
             logger.Log(LogLevel.Error, $"Error executing slash command '{path}': {ex.Message}", ex);
 
             // Send error response to Discord so user knows something went wrong
-            if (ctx is not null && !await CommandErrorHandlers.TryHandleAsync(ctx, ex, logger).ConfigureAwait(false))
+            if (ctx is not null && !await CommandErrorHandlers.TryHandleAsync(ctx, ex, logger, handler.Owner).ConfigureAwait(false))
             {
                 try
                 {
-                    if (deferred)
+                    if (deferred || ctx.Acknowledged)
                     {
-                        // If already deferred, send followup
+                        // Deferred, or the handler already answered: the message replaces a "thinking" message that has
+                        // no answer yet (deleted and sent privately after a public deferral), otherwise it is a followup
                         await ctx.FollowupAsync($"❌ An error occurred while executing the command.", null, true, ct).ConfigureAwait(false);
                     }
                     else

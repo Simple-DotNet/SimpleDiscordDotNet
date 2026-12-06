@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using SimpleDiscordNet.Gateway;
 using SimpleDiscordNet.Core;
@@ -24,6 +23,7 @@ internal sealed class Shard : IDisposable
     private volatile int _eventsPerSecond;
     private volatile int _commandsPerSecond;
     private readonly bool _ownsGateway;
+    private readonly TimeProvider _time; // measures the per-second rates
     private volatile bool _disposed;
 
     private EventHandler? _onConnected;
@@ -34,14 +34,18 @@ internal sealed class Shard : IDisposable
     /// Creates a new shard wrapper.
     /// Example: new Shard(0, 4, token, intents, json, logger)
     /// </summary>
-    public Shard(int shardId, int totalShards, ProtectedToken token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null, Func<int, CancellationToken, Task>? identifyGate = null, DiscordAddresses? addresses = null, bool rawMode = false)
+    /// <param name="identifyGate">Waits for this shard's turn to log in (Discord's max_concurrency pacing).</param>
+    /// <param name="identifySent">Called with the shard ID once a login (IDENTIFY) has been written, so the gate can
+    /// space the next turn from then.</param>
+    public Shard(int shardId, int totalShards, ProtectedToken token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null, Func<int, CancellationToken, Task>? identifyGate = null, DiscordAddresses? addresses = null, bool rawMode = false, Action<int>? identifySent = null)
     {
         _shardId = shardId;
         _totalShards = totalShards;
         _logger = logger;
         addresses ??= DiscordAddresses.Default;
-        _gateway = new GatewayClient(token, intents, json, shardId, totalShards, gatewayDebugLog, addresses.Gateway, identifyGate, followResumeUrl: !addresses.CustomGateway, rawMode: rawMode, useProxy: addresses.UseProxy);
+        _gateway = new GatewayClient(token, intents, json, shardId, totalShards, gatewayDebugLog, addresses.Gateway, identifyGate, followResumeUrl: !addresses.CustomGateway, rawMode: rawMode, useProxy: addresses.UseProxy, hostTrust: addresses.Trust, hostEncryption: addresses.Encryption, identifySent: identifySent);
         _ownsGateway = true;
+        _time = TimeProvider.System;
 
         WireEvents();
         _ = RunMetricsLoopAsync(_metricsCts.Token);
@@ -51,8 +55,10 @@ internal sealed class Shard : IDisposable
     /// Tracks a gateway connection created elsewhere: the bot's single, unsharded gateway, shown as shard 0 of 1.
     /// Dispose stops the tracking and leaves the gateway to its owner.
     /// </summary>
-    public Shard(GatewayClient gateway, int shardId, int totalShards, NativeLogger logger)
+    /// <param name="time">The clock the per-second rates are measured with; the system clock when null.</param>
+    public Shard(GatewayClient gateway, int shardId, int totalShards, NativeLogger logger, TimeProvider? time = null)
     {
+        _time = time ?? TimeProvider.System;
         _shardId = shardId;
         _totalShards = totalShards;
         _logger = logger;
@@ -90,6 +96,13 @@ internal sealed class Shard : IDisposable
             if (_status == ShardStatus.Connecting)
                 _status = ShardStatus.Connected;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Stopped on purpose while connecting (a lapsed lease, a changed shard count, or a stopping worker), not a fault
+            _status = ShardStatus.Disconnected;
+            _logger.Log(LogLevel.Debug, $"Shard {_shardId}/{_totalShards}: Connecting was cancelled");
+            throw;
+        }
         catch (Exception ex)
         {
             _status = ShardStatus.Failed;
@@ -109,7 +122,7 @@ internal sealed class Shard : IDisposable
     }
 
     /// <summary>
-    /// Returns current shard information for public API.
+    /// Returns current shard information for public API. The guild IDs are copied only if they are read.
     /// </summary>
     public ShardInfo ToInfo(string? hostUrl = null)
     {
@@ -120,7 +133,7 @@ internal sealed class Shard : IDisposable
             Status = _status,
             GuildCount = _gateway.GuildCount,
             Latency = _gateway.LatencyMs,
-            GuildIds = _gateway.GetGuildIds(),
+            GuildIdSource = _gateway.GetGuildIds,
             EventsPerSecond = _eventsPerSecond,
             CommandsPerSecond = _commandsPerSecond,
             HostUrl = hostUrl
@@ -170,17 +183,17 @@ internal sealed class Shard : IDisposable
     {
         long lastEvents = _gateway.DispatchCount;
         long lastCommands = _gateway.InteractionCount;
-        long lastTick = Stopwatch.GetTimestamp();
+        long lastTick = _time.GetTimestamp();
 
         try
         {
-            using PeriodicTimer timer = new(MetricsInterval);
+            using PeriodicTimer timer = new(MetricsInterval, _time);
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
             {
                 long events = _gateway.DispatchCount;
                 long commands = _gateway.InteractionCount;
-                double seconds = Stopwatch.GetElapsedTime(lastTick).TotalSeconds;
-                lastTick = Stopwatch.GetTimestamp();
+                double seconds = _time.GetElapsedTime(lastTick).TotalSeconds;
+                lastTick = _time.GetTimestamp();
 
                 if (seconds > 0)
                 {

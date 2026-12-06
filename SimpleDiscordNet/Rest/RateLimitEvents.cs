@@ -46,17 +46,6 @@ public sealed class RateLimitPreEmptiveWaitEvent
 }
 
 /// <summary>
-/// Event raised when a request is enqueued due to global rate limiting.
-/// </summary>
-public sealed class RateLimitRequestQueuedEvent
-{
-    public required string Route { get; init; }
-    public required int QueuePosition { get; init; }
-    public required int QueueLength { get; init; }
-    public required DateTimeOffset Timestamp { get; init; }
-}
-
-/// <summary>
 /// Snapshot of a rate limit bucket's current state.
 /// </summary>
 public sealed class RateLimitBucketInfo
@@ -91,6 +80,9 @@ public sealed class RateLimitBucketInfo
 /// <summary>
 /// Global event manager for rate limit events.
 /// Provides events for monitoring and responding to rate limit activity.
+/// Handlers run on the thread of the call that raised the event, after the limiter has let go of its locks, so a
+/// handler may call the library. A handler that throws is skipped, and its exception is raised through DiscordEvents.Error (it isn't thrown on).
+/// A route in an event never holds an interaction or webhook token.
 /// </summary>
 public static class RateLimitEventManager
 {
@@ -105,24 +97,33 @@ public static class RateLimitEventManager
     public static event EventHandler<RateLimitHitEvent>? RateLimitHit;
 
     /// <summary>
-    /// Raised when the limiter proactively waits to avoid hitting rate limits.
+    /// Raised when the limiter proactively waits to avoid hitting rate limits, for a bucket or, with BucketId "global",
+    /// when a call is queued for the bot's global limit.
     /// </summary>
     public static event EventHandler<RateLimitPreEmptiveWaitEvent>? PreEmptiveWait;
 
-    /// <summary>
-    /// Raised when a request is queued due to global rate limiting.
-    /// </summary>
-    public static event EventHandler<RateLimitRequestQueuedEvent>? RequestQueued;
+    internal static void RaiseBucketUpdated(RateLimitBucketUpdateEvent e) => Raise(BucketUpdated, e);
 
-    internal static void RaiseBucketUpdated(RateLimitBucketUpdateEvent e)
-        => BucketUpdated?.Invoke(null, e);
+    internal static void RaiseHit(RateLimitHitEvent e) => Raise(RateLimitHit, e);
 
-    internal static void RaiseHit(RateLimitHitEvent e)
-        => RateLimitHit?.Invoke(null, e);
+    internal static void RaisePreEmptiveWait(RateLimitPreEmptiveWaitEvent e) => Raise(PreEmptiveWait, e);
 
-    internal static void RaisePreEmptiveWait(RateLimitPreEmptiveWaitEvent e)
-        => PreEmptiveWait?.Invoke(null, e);
-
-    internal static void RaiseRequestQueued(RateLimitRequestQueuedEvent e)
-        => RequestQueued?.Invoke(null, e);
+    // Handlers run one by one, after the limiter has let go of its locks. A handler that throws is skipped, so it
+    // can't fail the call that raised the event or keep the other handlers from running.
+    private static void Raise<T>(EventHandler<T>? handlers, T e)
+    {
+        if (handlers is null) return;
+        foreach (Delegate handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((EventHandler<T>)handler)(null, e);
+            }
+            catch (Exception ex)
+            {
+                // A faulty handler can't fail the request, but it isn't hidden: the app's DiscordEvents.Error handlers hear of it
+                SimpleDiscordNet.Events.DiscordEvents.RaiseError(null, ex);
+            }
+        }
+    }
 }

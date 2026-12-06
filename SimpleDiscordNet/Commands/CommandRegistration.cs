@@ -8,14 +8,18 @@ namespace SimpleDiscordNet.Commands;
 public enum CommandRegistration
 {
     /// <summary>
-    /// One list for every server the bot is in (the default). One call at start, whatever the number of servers;
-    /// Discord can take up to an hour to show a change.
+    /// One list for every server the bot is in (the default), sent as one global call at start; Discord can take up
+    /// to an hour to show a change. Each server still gets its own list as it arrives at every start, while the bot
+    /// has attribute commands: its server-only commands ([ServerList]), or an empty list when it has none, which
+    /// removes server commands left from an earlier version or setting. So it also costs one low-priority call per
+    /// server at start. Within a run, a server's list is sent again only when it changes.
     /// </summary>
     Global,
 
     /// <summary>
-    /// Each server gets its own list, sent as the server arrives. Changes show at once; costs one call per server
-    /// at start.
+    /// Each server gets its own list with the bot's attribute commands for that server, sent as the server arrives at every
+    /// start. Changes show at once; costs one low-priority call per server at start, the same as Global's server
+    /// lists. Commands marked [Global] or [UserInstallable] still go in the global list.
     /// </summary>
     PerServer
 }

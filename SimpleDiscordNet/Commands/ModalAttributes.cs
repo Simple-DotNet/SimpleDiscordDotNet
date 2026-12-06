@@ -32,6 +32,10 @@ public sealed class ModalAttribute : Attribute
 
 /// <summary>
 /// Handles a submitted modal. The method takes the form class as a parameter, after any InteractionContext.
+/// The submission is deferred first. A modal opened from a message's button or select menu is deferred like that
+/// button, so ctx.UpdateMessageAsync still edits that message and RespondAsync or FollowupAsync send a new one.
+/// A modal opened from a slash or menu command gets a "thinking" reply that ctx.RespondAsync or FollowupAsync replaces.
+/// [Ephemeral] always uses a private "thinking" reply, and [NoDefer] leaves the first answer to the handler.
 /// <code>
 /// [ModalHandler]
 /// public async Task OnFeedback(InteractionContext ctx, FeedbackForm form)
@@ -163,6 +167,18 @@ public static class ModalFormRegistry
     public static void Register(ModalFormDefinition form)
     {
         lock (Gate) Forms[form.FormType] = form;
+    }
+
+    /// <summary>Removes the forms of one assembly (bot.RemoveCommands), so nothing here keeps its code. Returns how many were removed.</summary>
+    internal static int Forget(System.Reflection.Assembly assembly)
+    {
+        ArgumentNullException.ThrowIfNull(assembly);
+        lock (Gate)
+        {
+            Type[] removed = [.. Forms.Keys.Where(t => t.Assembly == assembly)];
+            foreach (Type type in removed) Forms.Remove(type);
+            return removed.Length;
+        }
     }
 
     internal static ModalFormDefinition Get(Type formType)

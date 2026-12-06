@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Reflection;
 using System.Text;
 using SimpleDiscordNet.Gateway;
 using SimpleDiscordNet.Primitives;
@@ -44,24 +46,26 @@ public sealed class ProxyTests
         }
     }
 
-    // ClientWebSocket reads the system proxy once per process, so only the opt-out can be observed here.
+    // Where the request goes can't prove the opt-out: after an earlier ClientWebSocket with default options ran in the
+    // same process, a socket without the opt-out was seen to reach the origin too (.NET reuses a handler across such
+    // sockets). So the options of the socket the gateway built are checked themselves.
     [Fact]
     public async Task Gateway_skips_the_system_proxy_when_turned_off()
     {
         using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
         using TcpListener proxy = Listen();
-        using TcpListener origin = Listen();
+        using FakeGateway origin = new();
         IWebProxy previous = HttpClient.DefaultProxy;
         HttpClient.DefaultProxy = new WebProxy($"http://127.0.0.1:{Port(proxy)}");
         try
         {
-            using GatewayClient gateway = new("x", DiscordIntents.Guilds, Json.Options,
-                gatewayUri: new Uri($"ws://127.0.0.1:{Port(origin)}/?v=10&encoding=json"), useProxy: false);
-            Task<string> request = FirstRequestLineAsync(origin, timeout.Token);
+            using GatewayClient gateway = new("x", DiscordIntents.Guilds, Json.Options, gatewayUri: origin.Uri, useProxy: false);
 
-            _ = gateway.ConnectAsync(timeout.Token).ContinueWith(_ => { }, TaskScheduler.Default);
+            await gateway.ConnectAsync(timeout.Token);
+            await origin.NextConnectionAsync();
 
-            Assert.StartsWith("GET /?v=10", await request);
+            ClientWebSocket socket = Assert.IsType<ClientWebSocket>(SocketOf(gateway));
+            Assert.Null(socket.Options.Proxy);
             Assert.False(proxy.Pending());
         }
         finally
@@ -69,6 +73,36 @@ public sealed class ProxyTests
             HttpClient.DefaultProxy = previous;
         }
     }
+
+    // The counterpart, so the check above tells the two settings apart: a socket left to the system proxy has one set
+    [Fact]
+    public async Task Gateway_leaves_the_system_proxy_on_by_default()
+    {
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+        using FakeGateway origin = new();
+        // A proxy that is set but passes loopback by: a machine's own proxy settings (HTTP_PROXY and the like) would
+        // otherwise carry this test's loopback connection to the proxy
+        IWebProxy previous = HttpClient.DefaultProxy;
+        HttpClient.DefaultProxy = new WebProxy("http://127.0.0.1:9", BypassOnLocal: true);
+        try
+        {
+            using GatewayClient gateway = new("x", DiscordIntents.Guilds, Json.Options, gatewayUri: origin.Uri);
+
+            await gateway.ConnectAsync(timeout.Token);
+            await origin.NextConnectionAsync();
+
+            ClientWebSocket socket = Assert.IsType<ClientWebSocket>(SocketOf(gateway));
+            Assert.NotNull(socket.Options.Proxy);
+        }
+        finally
+        {
+            HttpClient.DefaultProxy = previous;
+        }
+    }
+
+    // The gateway's current socket. Private, so read by name; a rename makes these tests fail, never pass.
+    private static object? SocketOf(GatewayClient gateway)
+        => typeof(GatewayClient).GetField("_ws", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(gateway);
 
     private static TcpListener Listen()
     {

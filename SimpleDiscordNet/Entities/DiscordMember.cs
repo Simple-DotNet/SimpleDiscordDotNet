@@ -10,6 +10,9 @@ public sealed class DiscordMember
     /// <summary>
     /// The guild this member belongs to.
     /// Note: Populated after deserialization as Discord's member API doesn't include guild in JSON.
+    /// In raw mode the members an interaction carries (its own member and the resolved ones) have an empty server with only
+    /// its ID set, not bound to any bot: there is no server entity there, so use its ID only. (A member's helpers still act
+    /// through the bot that received the interaction.)
     /// </summary>
     [JsonIgnore]
     public DiscordGuild Guild { get; internal set; } = null!;
@@ -82,61 +85,71 @@ public sealed class DiscordMember
     /// </summary>
     public bool HasRole(ulong roleId) => Roles.Contains(roleId);
 
+    /// <summary>The bot that produced this member, or null for one the app built itself.</summary>
+    internal Context.DiscordContextOperations? Origin;
+
+    /// <summary>
+    /// The operations the helpers below use: the bot that produced this member (or its guild or user), and only for
+    /// a member the app built itself, DiscordContext.Operations.
+    /// </summary>
+    private Context.IDiscordContextOperations Operations
+        => Origin ?? Guild?.Origin ?? User?.Origin ?? Context.DiscordContext.Operations;
+
     /// <summary>
     /// Adds a role to this member.
     /// Example: await member.AddRoleAsync(roleId);
     /// </summary>
     public Task AddRoleAsync(ulong roleId, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.AddRoleToMemberAsync(Guild.Id.ToString(CultureInfo.InvariantCulture), User.Id.ToString(CultureInfo.InvariantCulture), roleId.ToString(CultureInfo.InvariantCulture), ct);
+        => Operations.AddRoleToMemberAsync(Guild.Id.ToString(CultureInfo.InvariantCulture), User.Id.ToString(CultureInfo.InvariantCulture), roleId.ToString(CultureInfo.InvariantCulture), ct);
 
     /// <summary>
     /// Removes a role from this member.
     /// Example: await member.RemoveRoleAsync(roleId);
     /// </summary>
     public Task RemoveRoleAsync(ulong roleId, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.RemoveRoleFromMemberAsync(Guild.Id.ToString(CultureInfo.InvariantCulture), User.Id.ToString(CultureInfo.InvariantCulture), roleId.ToString(CultureInfo.InvariantCulture), ct);
+        => Operations.RemoveRoleFromMemberAsync(Guild.Id.ToString(CultureInfo.InvariantCulture), User.Id.ToString(CultureInfo.InvariantCulture), roleId.ToString(CultureInfo.InvariantCulture), ct);
 
     /// <summary>
     /// Kicks this member from the guild.
     /// Example: await member.KickAsync(reason: "Spam");
     /// </summary>
     public Task KickAsync(CancellationToken ct = default, string? reason = null)
-        => Context.DiscordContext.Operations.KickMemberAsync(Guild.Id, User.Id, ct, reason);
+        => Operations.KickMemberAsync(Guild.Id, User.Id, ct, reason);
 
     /// <summary>
     /// Bans this member from the guild.
     /// Example: await member.BanAsync(deleteMessageDays: 1, reason: "Spam");
     /// </summary>
     public Task BanAsync(int? deleteMessageDays = null, CancellationToken ct = default, string? reason = null)
-        => Context.DiscordContext.Operations.BanMemberAsync(Guild.Id.ToString(CultureInfo.InvariantCulture), User.Id.ToString(CultureInfo.InvariantCulture), deleteMessageDays, ct, reason);
+        => Operations.BanMemberAsync(Guild.Id.ToString(CultureInfo.InvariantCulture), User.Id.ToString(CultureInfo.InvariantCulture), deleteMessageDays, ct, reason);
 
     /// <summary>
     /// Times out this member for a duration.
     /// Example: await member.TimeoutAsync(TimeSpan.FromHours(1));
     /// </summary>
     public Task TimeoutAsync(TimeSpan duration, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.TimeoutMemberAsync(Guild.Id, User.Id, duration, ct);
+        => Operations.TimeoutMemberAsync(Guild.Id, User.Id, duration, ct);
 
     /// <summary>
     /// Removes the timeout from this member.
     /// Example: await member.RemoveTimeoutAsync();
     /// </summary>
     public Task RemoveTimeoutAsync(CancellationToken ct = default)
-        => Context.DiscordContext.Operations.RemoveTimeoutMemberAsync(Guild.Id, User.Id, ct);
+        => Operations.RemoveTimeoutMemberAsync(Guild.Id, User.Id, ct);
 
     /// <summary>
     /// Mutes this member in voice channels.
     /// Example: await member.MuteAsync();
     /// </summary>
     public Task MuteAsync(CancellationToken ct = default)
-        => Context.DiscordContext.Operations.MuteMemberAsync(Guild.Id, User.Id, ct);
+        => Operations.MuteMemberAsync(Guild.Id, User.Id, ct);
 
     /// <summary>
     /// Unmutes this member in voice channels.
     /// Example: await member.UnmuteAsync();
     /// </summary>
     public Task UnmuteAsync(CancellationToken ct = default)
-        => Context.DiscordContext.Operations.UnmuteMemberAsync(Guild.Id, User.Id, ct);
+        => Operations.UnmuteMemberAsync(Guild.Id, User.Id, ct);
 
     /// <summary>
     /// Checks if the member is currently timed out.
@@ -163,7 +176,8 @@ public sealed class DiscordMember
     public bool IsBot => User.IsBot;
 
     /// <summary>
-    /// Returns true if this member is the currently running bot (checks against DiscordContext.BotUser).
+    /// Returns true if this member is the bot that produced it (the same check as <see cref="DiscordUser.IsCurrentBot"/>
+    /// on its user: for a member the app built itself, the bot in DiscordContext.BotUser).
     /// Use this to ignore the bot's own actions/events.
     /// Example: if (member.IsCurrentBot) return; // Ignore self
     /// </summary>

@@ -163,6 +163,31 @@ public sealed class ServerListTests : IDisposable
     }
 
     [Fact]
+    public void Changing_a_server_list_through_the_bot_queues_only_known_servers_whose_commands_use_it()
+    {
+        using DiscordBot bot = DiscordBot.NewBuilder().WithToken("x").WithCommandRegistration(CommandRegistration.PerServer).Build();
+        GuildCommandRegistry registry = (GuildCommandRegistry)CoreReflection.Field(bot, "_commandRegistry")!;
+        ConcurrentDictionary<ulong, byte> queued = (ConcurrentDictionary<ulong, byte>)typeof(GuildCommandRegistry)
+            .GetField("_queued", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!;
+        registry.Arrived(5); // servers the bot is in (not hosted, so not queued on arrival)
+        registry.Arrived(6);
+        Assert.False(queued.ContainsKey(5));
+        Assert.False(queued.ContainsKey(6));
+
+        Assert.True(bot.AddToServerList("music", 5));            // paid-play uses "music": its list is sent again
+        Assert.True(bot.AddToServerList("nobody-uses-this", 6)); // no command uses this list
+        Assert.True(bot.AddToServerList("music", 77));           // a server the bot was never in
+
+        Assert.True(queued.ContainsKey(5));
+        Assert.False(queued.ContainsKey(6));
+        Assert.False(queued.ContainsKey(77));
+
+        queued.Clear();
+        Assert.True(bot.RemoveFromServerList("music", 5));       // leaving a list resyncs too
+        Assert.True(queued.ContainsKey(5));
+    }
+
+    [Fact]
     public async Task Handlers_with_a_server_list_refuse_other_servers_and_DMs()
     {
         NamedIdLists servers = new();

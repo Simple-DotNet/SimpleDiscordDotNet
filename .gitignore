@@ -8,6 +8,7 @@ Release/
 
 # .NET artifacts
 TestResults/
+*.trx
 .vs/
 
 # JetBrains Rider / IntelliJ
@@ -42,5 +43,22 @@ packages/
 # Github Wiki Pages
 wiki/
 
-# Session handoff notes
+# Session handoff notes, plans and working notes (local only)
 Session.txt
+plans/
+CurrentIssue.md
+scratch/
+results/
+
+# Pack and publish output
+nupkgs/
+artifacts/
+publish/
+
+# Certificates, private keys and local secrets
+*.pfx
+*.p12
+*.pem
+*.key
+.env
+.env.*

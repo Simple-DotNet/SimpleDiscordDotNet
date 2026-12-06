@@ -143,7 +143,7 @@ public class RuntimeCommandTests : IDisposable
         AutocompleteHandler handler = new((_, _) => ValueTask.FromResult<IEnumerable<CommandChoice>>([]));
         _runtime.MapAutocomplete(7, "mod user ban", "reason", handler);
 
-        Assert.True(_runtime.TryGetAutocomplete("7", "mod:user:ban:reason", out AutocompleteHandler found));
+        Assert.True(_runtime.TryGetAutocomplete("7", "mod:user:ban:reason", out AutocompleteHandler? found));
         Assert.Same(handler, found);
         Assert.False(_runtime.TryGetAutocomplete("8", "mod:user:ban:reason", out _));
     }
@@ -173,7 +173,6 @@ public class RuntimeCommandBotTests
     [Fact]
     public async Task Server_zero_is_refused()
     {
-        // Raw mode runs handlers too (decided 2026-12-05); see RuntimeCommandLoadingTests.Handlers_can_be_mapped_in_raw_mode
         using DiscordBot bot = DiscordBot.NewBuilder().WithToken("x").Build();
 
         Assert.Throws<ArgumentOutOfRangeException>(() => bot.MapGuildCommand(0, "ping", (_, _) => ValueTask.CompletedTask));

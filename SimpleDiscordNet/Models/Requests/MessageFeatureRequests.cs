@@ -33,14 +33,17 @@ internal sealed class ForumPostResponse
     public DiscordMessage? message { get; set; }
 }
 
+// The reply models below are nullable where Discord's JSON may hold null or leave a value out: the serializer doesn't
+// enforce non-null fields, so the REST code checks each one
+
 internal sealed class ThreadListResponse
 {
-    public DiscordChannel[] threads { get; set; } = [];
+    public DiscordChannel?[]? threads { get; set; }
 }
 
 internal sealed class PollVotersResponse
 {
-    public DiscordUser[] users { get; set; } = [];
+    public DiscordUser?[]? users { get; set; }
 }
 
 internal sealed class BulkBanRequest
@@ -58,14 +61,6 @@ internal sealed class MessageSearchResponse
 internal sealed class ApplicationEmojiListResponse
 {
     public DiscordEmoji[] items { get; set; } = [];
-}
-
-internal sealed class ChannelPositionRequest
-{
-    public required string id { get; init; }
-    public int? position { get; init; }
-    public bool? lock_permissions { get; init; }
-    public string? parent_id { get; init; }
 }
 
 internal sealed class RolePositionRequest

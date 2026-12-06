@@ -6,6 +6,8 @@ namespace SimpleDiscordNet.Commands;
 /// hour to show a change. Commands can't be used in DMs unless <see cref="AllowDMs"/> is set; DMs only work for global
 /// commands. A command limited by [ServerList] can't also be global. A bot for one server (ForServer) and a client of
 /// a host register everything in their own server, so this has no effect there.
+/// On a class it counts for the commands of the classes derived from it too (the nearest class that has it counts, so
+/// a derived class's own [Global] replaces its base class's); a command's own attribute replaces its class's.
 /// Example: [Global] or [Global(AllowDMs = true)]
 /// </summary>
 [AttributeUsage(AttributeTargets.Method | AttributeTargets.Class, AllowMultiple = false)]
@@ -18,7 +20,8 @@ public sealed class GlobalAttribute : Attribute
 /// <summary>
 /// Lets people install the command to their own account and use it anywhere, including servers
 /// the bot isn't in and private DMs. Enable User Install for your app in the Developer Portal too.
-/// Applies to global commands. Use on a method, or on a command group class.
+/// Applies to global commands. Use on a method, or on a command group class; on a class it counts for the classes
+/// derived from it too (the nearest class that has it counts).
 /// </summary>
 [AttributeUsage(AttributeTargets.Method | AttributeTargets.Class, AllowMultiple = false)]
 public sealed class UserInstallableAttribute : Attribute;

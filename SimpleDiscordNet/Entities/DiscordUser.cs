@@ -96,17 +96,21 @@ public sealed class DiscordUser
     /// </summary>
     public bool IsBot => Bot == true;
 
-    /// <summary>
-    /// Returns true if this user is the currently running bot (checks against DiscordContext.BotUser).
-    /// Use this to ignore the bot's own messages/events.
-    /// Example: if (user.IsCurrentBot) return; // Ignore self
-    /// </summary>
-    public bool IsCurrentBot => Context.DiscordContext.BotUser?.Id == Id;
+    /// <summary>The bot that produced this user, or null for one the app built itself.</summary>
+    internal Context.DiscordContextOperations? Origin;
 
     /// <summary>
-    /// Sends a direct message to this user by creating a DM channel and sending a message.
+    /// Returns true if this user is the bot that produced it (for a user the app built itself, the bot in
+    /// DiscordContext.BotUser). Use this to ignore the bot's own messages/events.
+    /// Example: if (user.IsCurrentBot) return; // Ignore self
+    /// </summary>
+    public bool IsCurrentBot => (Origin is { } origin ? origin.BotUser : Context.DiscordContext.BotUser)?.Id == Id;
+
+    /// <summary>
+    /// Sends a direct message to this user by creating a DM channel and sending a message, through the bot that
+    /// produced this user (DiscordContext.Operations for a user the app built itself).
     /// Example: await user.SendDMAsync("Hello!");
     /// </summary>
     public Task<DiscordMessage?> SendDMAsync(string content, EmbedBuilder? embed = null, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.SendDMAsync(Id.ToString(CultureInfo.InvariantCulture), content, embed, ct);
+        => ((Context.IDiscordContextOperations?)Origin ?? Context.DiscordContext.Operations).SendDMAsync(Id.ToString(CultureInfo.InvariantCulture), content, embed, ct);
 }

@@ -43,6 +43,13 @@ internal static class ClusterCrypto
     /// Both sides get the same keys. Throws CryptographicException for a key that isn't a P-256 public key.
     /// </summary>
     public static (byte[] ClientToServer, byte[] ServerToClient) DeriveKeys(ECDiffieHellman own, byte[] otherPublicKey, byte[] clientPublicKey, byte[] serverPublicKey, string sessionId)
+        => DeriveKeys(own, otherPublicKey, SHA256.HashData([.. clientPublicKey, .. serverPublicKey]), [.. Info, .. Encoding.ASCII.GetBytes(sessionId)]);
+
+    /// <summary>
+    /// The two session keys from an ECDH agreement, expanded with HKDF-SHA256 under the given salt and info. The host's
+    /// encryption for client bots (Hosting.HostEncryption) uses this with its own salt and info.
+    /// </summary>
+    internal static (byte[] ClientToServer, byte[] ServerToClient) DeriveKeys(ECDiffieHellman own, byte[] otherPublicKey, byte[] salt, byte[] info)
     {
         using ECDiffieHellman other = ECDiffieHellman.Create();
         other.ImportSubjectPublicKeyInfo(otherPublicKey, out int read);
@@ -53,8 +60,6 @@ internal static class ClusterCrypto
         byte[] material = [];
         try
         {
-            byte[] salt = SHA256.HashData([.. clientPublicKey, .. serverPublicKey]);
-            byte[] info = [.. Info, .. Encoding.ASCII.GetBytes(sessionId)];
             material = HKDF.DeriveKey(HashAlgorithmName.SHA256, secret, KeySize * 2, salt, info);
             return (material[..KeySize], material[KeySize..]);
         }
@@ -66,6 +71,9 @@ internal static class ClusterCrypto
     }
 
     public static string NewSessionId() => Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+
+    /// <summary>True for an ID in the form <see cref="NewSessionId"/> makes: 32 hex digits.</summary>
+    public static bool IsSessionId([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] string? id) => id is { Length: 32 } && id.All(char.IsAsciiHexDigit);
 
     /// <summary>What a request's encryption is bound to, so a body can't be moved to another call.</summary>
     public static byte[] RequestContext(string method, string pathAndQuery, long timeMs, string nonce)
@@ -110,10 +118,18 @@ internal static class ClusterCrypto
 /// <summary>One agreed session: its ID, a key for each direction and when it ends.</summary>
 internal sealed class ClusterSession(string id, byte[] sendKey, byte[] receiveKey, long expiresAtMs)
 {
+    private long _lastUsedMs;
+
     public string Id { get; } = id;
     public byte[] SendKey { get; } = sendKey;
     public byte[] ReceiveKey { get; } = receiveKey;
     public long ExpiresAtMs { get; } = expiresAtMs;
+
+    /// <summary>When the receiver last found this session for a request (or added it), on its store's clock.</summary>
+    public long LastUsedMs { get => Interlocked.Read(ref _lastUsedMs); set => Interlocked.Exchange(ref _lastUsedMs, value); }
+
+    /// <summary>True once the receiver has found this session for a request after adding it.</summary>
+    public bool Used { get; set; }
 
     public bool IsExpired(long nowMs) => nowMs >= ExpiresAtMs;
 
@@ -125,43 +141,87 @@ internal sealed class ClusterSession(string id, byte[] sendKey, byte[] receiveKe
     }
 }
 
-/// <summary>The receiver's sessions, kept until they end. Only callers holding the cluster key can make one.</summary>
-internal sealed class ClusterSessionStore
+/// <summary>
+/// The receiver's sessions. Only callers holding the cluster key can make one. A session ends at its lifetime, and
+/// earlier when it isn't used: one never used within <see cref="UnusedLimit"/> of being agreed, or one not used for
+/// <see cref="IdleLimit"/>. A caller whose session was dropped is answered 401 and agrees a new one, so a burst of
+/// key exchanges fills the store for a minute at most.
+/// A place is reserved before a session is added, so key exchanges arriving together can't pass <see cref="MaxSessions"/>.
+/// </summary>
+internal sealed class ClusterSessionStore(Func<long> clockMs)
 {
     public const int MaxSessions = 4096;
+
+    /// <summary>A caller uses a session at once for the call that made it agree one, so one unused this long was abandoned.</summary>
+    public static readonly TimeSpan UnusedLimit = TimeSpan.FromMinutes(1);
+
+    /// <summary>A session not used for this long is dropped; its caller agrees a new one on its next call.</summary>
+    public static readonly TimeSpan IdleLimit = TimeSpan.FromMinutes(10);
+
     private readonly ConcurrentDictionary<string, ClusterSession> _sessions = new(StringComparer.Ordinal);
+    private int _reserved; // sessions held plus places being filled; never above MaxSessions once a session is added
+
+    /// <summary>A store on <see cref="Environment.TickCount64"/>, the clock session lifetimes are set on.</summary>
+    public ClusterSessionStore() : this(static () => Environment.TickCount64) { }
 
     public int Count => _sessions.Count;
 
-    /// <summary>Adds a session, first removing ended ones. False if the store is still full.</summary>
+    /// <summary>Adds a session, first removing ended and unused ones when full. False if the store is still full.</summary>
     public bool TryAdd(ClusterSession session)
     {
-        long now = Environment.TickCount64;
-        if (_sessions.Count >= MaxSessions)
+        long now = clockMs();
+        if (Interlocked.Increment(ref _reserved) > MaxSessions)
         {
             // Ended sessions aren't wiped here or in Get: a request may still be using one. Clear wipes them all.
             foreach ((string id, ClusterSession old) in _sessions)
             {
-                if (old.IsExpired(now)) _sessions.TryRemove(id, out _);
+                if (HasEnded(old, now)) Remove(id);
             }
-            if (_sessions.Count >= MaxSessions) return false;
+            if (Volatile.Read(ref _reserved) > MaxSessions)
+            {
+                Interlocked.Decrement(ref _reserved);
+                return false;
+            }
         }
-        return _sessions.TryAdd(session.Id, session);
+
+        session.LastUsedMs = now;
+        if (_sessions.TryAdd(session.Id, session)) return true;
+        Interlocked.Decrement(ref _reserved);
+        return false;
     }
 
     public ClusterSession? Get(string? id)
     {
         if (id is null || !_sessions.TryGetValue(id, out ClusterSession? session)) return null;
-        if (!session.IsExpired(Environment.TickCount64)) return session;
-        _sessions.TryRemove(id, out _);
+        long now = clockMs();
+        if (!HasEnded(session, now))
+        {
+            session.Used = true;
+            session.LastUsedMs = now;
+            return session;
+        }
+        Remove(id);
         return null;
     }
 
+    private static bool HasEnded(ClusterSession session, long nowMs)
+        => session.IsExpired(nowMs)
+           || nowMs - session.LastUsedMs >= (long)(session.Used ? IdleLimit : UnusedLimit).TotalMilliseconds;
+
+    private bool Remove(string id, out ClusterSession? session)
+    {
+        if (!_sessions.TryRemove(id, out session)) return false;
+        Interlocked.Decrement(ref _reserved);
+        return true;
+    }
+
+    private void Remove(string id) => Remove(id, out _);
+
     public void Clear()
     {
-        foreach ((string id, ClusterSession session) in _sessions)
+        foreach (string id in _sessions.Keys)
         {
-            if (_sessions.TryRemove(id, out _)) session.Wipe();
+            if (Remove(id, out ClusterSession? session)) session?.Wipe();
         }
     }
 }

@@ -49,6 +49,12 @@ public sealed record ApplicationTeamMember
 {
     public required ApplicationUser User { get; init; }
 
+    /// <summary>
+    /// The member's membership state: 1 (INVITED) or 2 (ACCEPTED), as Discord's Team Member Object lists it.
+    /// 0 means Discord didn't send it.
+    /// </summary>
+    public int Membership_State { get; init; }
+
     /// <summary>admin, developer or read_only. Discord doesn't list the team's owner here as a role.</summary>
     public string? Role { get; init; }
 }

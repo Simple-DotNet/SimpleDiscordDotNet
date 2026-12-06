@@ -4,13 +4,16 @@ using System.Text.Json;
 namespace SimpleDiscordNet.Models;
 
 /// <summary>
-/// Minimal definition model for Discord application commands used for sync (guild-scoped during development).
-/// Supports both subcommands (nested options) and command parameters (type 3-11).
+/// A Discord application command as it is registered, globally or in a server, and each of its options, which use the
+/// same shape (subcommands and groups nest their options). Build one with <see cref="Commands.CommandBuilder"/>.
 /// </summary>
 public sealed class ApplicationCommandDefinition
 {
     public required string name { get; set; }
-    public int type { get; set; } // 1 = SUB_COMMAND, 2 = SUB_COMMAND_GROUP, 3 = STRING, 4 = INTEGER, 5 = BOOLEAN, 6 = USER, 7 = CHANNEL, 8 = ROLE, 9 = MENTIONABLE, 10 = NUMBER, 11 = ATTACHMENT
+
+    // On a command: 1 = CHAT_INPUT (slash), 2 = USER menu, 3 = MESSAGE menu.
+    // On an option: 1 = SUB_COMMAND, 2 = SUB_COMMAND_GROUP, 3 = STRING, 4 = INTEGER, 5 = BOOLEAN, 6 = USER, 7 = CHANNEL, 8 = ROLE, 9 = MENTIONABLE, 10 = NUMBER, 11 = ATTACHMENT
+    public int type { get; set; }
     public required string description { get; set; }
     public ApplicationCommandDefinition[]? options { get; set; } // For subcommands or parameters
     public bool? required { get; set; } // For command options
@@ -49,14 +52,17 @@ public sealed class ApplicationCommandDefinition
 
     /// <summary>
     /// True if the command is registered globally whatever the bot's startup setting ([Global] or [UserInstallable]).
-    /// Not sent to Discord.
+    /// Set by the source generator for attribute commands, and used only for them: a list given to
+    /// SetGuildCommandsAsync is sent to that one server as it is, so this is ignored there. Not sent to Discord.
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool Global { get; set; }
 
     /// <summary>
     /// Named server lists (bot.AddToServerList) the command is limited to: it is registered only in the servers in
-    /// them. Null for no limit. Not sent to Discord.
+    /// them. Null for no limit. Set by the source generator from [ServerList], and used only for attribute commands:
+    /// a list given to SetGuildCommandsAsync is sent to that one server as it is, so this is ignored there.
+    /// Not sent to Discord.
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public string[]? ServerLists { get; set; }
@@ -91,8 +97,13 @@ public sealed class CommandChoice
         => new() { name = name, value = ParseValue($"\"{JsonEncodedText.Encode(value)}\"") };
 
     /// <summary>Creates a choice with a number value.</summary>
+    /// <exception cref="ArgumentException">The value is NaN or infinite, which JSON can't hold.</exception>
     public static CommandChoice Create(string name, double value)
-        => new() { name = name, value = ParseValue(value.ToString("R", CultureInfo.InvariantCulture)) };
+    {
+        if (!double.IsFinite(value))
+            throw new ArgumentException("A choice's number must be finite: JSON has no NaN or infinity.", nameof(value));
+        return new() { name = name, value = ParseValue(value.ToString("R", CultureInfo.InvariantCulture)) };
+    }
 
     private static JsonElement ParseValue(string json)
     {

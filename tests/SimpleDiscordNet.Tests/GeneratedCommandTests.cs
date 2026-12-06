@@ -14,7 +14,7 @@ public sealed class GeneratedTestCommands
     public static object?[] Captured { get; private set; } = [];
 
     [SlashCommand("numbers", "numeric options")]
-    public Task NumbersAsync(InteractionContext ctx, double amount, float? ratio, ulong snowflake, ulong? optional)
+    public Task NumbersAsync(InteractionContext ctx, double amount, ulong snowflake, float? ratio, ulong? optional)
     {
         Captured = [amount, ratio, snowflake, optional];
         return Task.CompletedTask;
@@ -51,6 +51,39 @@ public sealed class GeneratedTestCommands
     }
 }
 
+/// <summary>
+/// Optional options whose parameters aren't nullable: a string with a null default in code without nullable
+/// annotations, and Required = false on a string and on a user.
+/// </summary>
+public sealed class GeneratedOptionalCommands
+{
+    public static object?[] Captured { get; set; } = [];
+
+#nullable disable
+    [SlashCommand("gen-optional-oblivious", "string with a null default, nullable annotations off")]
+    public Task ObliviousAsync(InteractionContext ctx, string reason = null)
+    {
+        Captured = [reason ?? "<null>"];
+        return Task.CompletedTask;
+    }
+#nullable restore
+
+    [SlashCommand("gen-optional-string", "Required = false on a string that isn't nullable")]
+    public Task NotRequiredStringAsync(InteractionContext ctx, [CommandOption("reason", "why", Required = false)] string reason)
+    {
+        Captured = [reason is null ? "<null>" : reason];
+        return Task.CompletedTask;
+    }
+
+    [SlashCommand("gen-optional-user", "Required = false on a user that isn't nullable")]
+    public Task NotRequiredUserAsync(InteractionContext ctx, [CommandOption("target", "who", Required = false)] DiscordUser target)
+    {
+        Captured = [target is null ? "<null>" : target.Username];
+        return Task.CompletedTask;
+    }
+}
+
+[Collection(nameof(StaticEventsCollection))]
 public class GeneratedCommandTests
 {
     private static IGeneratedManifest Manifest { get; } = GeneratedRegistry.Providers
@@ -181,6 +214,33 @@ public class GeneratedCommandTests
         Assert.Equal(13, age.min_value);
         Assert.Equal(120, age.max_value);
         Assert.False(age.required);
+    }
+
+    [Theory]
+    [InlineData("gen-optional-oblivious", "reason")]
+    [InlineData("gen-optional-string", "reason")]
+    [InlineData("gen-optional-user", "target")]
+    public async Task An_omitted_optional_option_whose_parameter_isnt_nullable_reaches_the_handler_as_null(string command, string option)
+    {
+        ApplicationCommandDefinition definition = Manifest.Definitions.Single(d => d.name == command).options!.Single(o => o.name == option);
+        Assert.NotEqual(true, definition.required); // Discord is told the option is optional
+        GeneratedOptionalCommands.Captured = [];
+
+        await Manifest.Ungrouped[command].Invoke(Context(new ApplicationCommandData { Name = command }), CancellationToken.None);
+
+        Assert.Equal(new object?[] { "<null>" }, GeneratedOptionalCommands.Captured);
+    }
+
+    [Fact]
+    public async Task A_given_optional_option_still_reaches_the_handler()
+    {
+        GeneratedOptionalCommands.Captured = [];
+
+        await Manifest.Ungrouped["gen-optional-string"].Invoke(
+            Context(new ApplicationCommandData { Name = "gen-optional-string", Options = [new InteractionOption { Name = "reason", String = "because" }] }),
+            CancellationToken.None);
+
+        Assert.Equal(new object?[] { "because" }, GeneratedOptionalCommands.Captured);
     }
 
     [Fact]

@@ -90,6 +90,7 @@ public sealed class GroupedAttributeCommands
     public Task ReloadAsync(InteractionContext ctx) => Task.CompletedTask;
 }
 
+[Collection(nameof(StaticEventsCollection))]
 public class CommandAttributeTests
 {
     private static IGeneratedManifest Manifest { get; } = GeneratedRegistry.Providers
@@ -198,6 +199,7 @@ public class CommandAttributeTests
     }
 }
 
+[Collection(nameof(StaticEventsCollection))]
 public class ModalFormTests : IDisposable
 {
     private readonly GatewayClient _gateway = new("token", DiscordIntents.Guilds, Json.Options);

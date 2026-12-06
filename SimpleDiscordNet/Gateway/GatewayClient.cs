@@ -22,12 +22,25 @@ internal sealed partial class GatewayClient(
     Func<int, CancellationToken, Task>? identifyGate = null,
     bool followResumeUrl = true,
     bool rawMode = false,
-    bool useProxy = true)
+    bool useProxy = true,
+    Core.HostCertificateTrust? hostTrust = null,
+    Core.HostEncryptionClient? hostEncryption = null,
+    Action<int>? identifySent = null)
     : IDisposable
 {
-    private volatile ClientWebSocket _ws = new();
+    // A ClientWebSocket, or the encrypting socket over one when this library's encryption is on (Core.HostEncryptionClient)
+    private volatile WebSocket _ws = new ClientWebSocket();
 
-    /// <summary>Raised just before a fresh login (Identify) is sent. Resumes don't raise it.</summary>
+    // True when _ws is this library's encrypting socket. Its close frames are not sealed, so a close code is only known
+    // to come from the host when the host's sealed close notice before it gave the same code
+    // (EncryptedWebSocket.SealedCloseStatus). That confirmation is required for the stop-for-good codes only (see
+    // HandleCloseFrameAsync). Set for each new socket in ConnectSocketAsync and read by the receive loop, the only
+    // code that changes the socket after the start.
+    private volatile bool _encryptedSocket;
+
+    /// <summary>
+    /// Raised once a fresh login (Identify) has been sent; a send that failed doesn't raise it. Resumes don't raise it.
+    /// </summary>
     public event Action? Identifying;
 
     /// <summary>
@@ -40,13 +53,33 @@ internal sealed partial class GatewayClient(
     public bool RawMode => rawMode;
     private int _disposed; // 1 once Dispose has started
     private readonly CancellationTokenSource _internalCts = new();
+
+    /// <summary>
+    /// The token that ends when the connection stops (DisconnectAsync, a fatal close, Dispose). A cancelled token once
+    /// Dispose has freed the source: reading <c>Token</c> of a disposed source throws ObjectDisposedException, which
+    /// would reach a send, a login or a heartbeat that starts as Dispose runs, as an error instead of a clean stop.
+    /// </summary>
+    private CancellationToken StopToken
+    {
+        get
+        {
+            try { return _internalCts.Token; }
+            catch (ObjectDisposedException) { return new CancellationToken(true); }
+        }
+    }
+
+    /// <summary>Ends <see cref="StopToken"/>; nothing to do once Dispose has freed the source (it cancelled it first).</summary>
+    private async Task StopAsync()
+    {
+        try { await _internalCts.CancelAsync().ConfigureAwait(false); }
+        catch (ObjectDisposedException) { /* Dispose already ended it */ }
+    }
     private Task? _loopTask;
     private long _seq;
     private volatile string? _sessionId;
     private volatile string? _resumeGatewayUrl;
     private int _heartbeatIntervalMs;
-    private volatile bool _awaitingHeartbeatAck;
-    private int _missedHeartbeatAcks;
+    private long _heartbeatAcks; // heartbeat acks received, for the heartbeat loop to see whether one came since its last beat
     private int _reconnectAttempt;
     private volatile bool _sessionExpired;
     private volatile bool _autoReconnect = true;
@@ -54,6 +87,24 @@ internal sealed partial class GatewayClient(
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private CancellationTokenSource? _ctsHeartbeat;
     private readonly object _heartbeatLock = new();
+    private int _started; // 1 while ConnectAsync runs and once it has started the receive loop
+
+    // The receive loop of the code running now, if any: Dispose called from it (by a handler) can't wait for it to end.
+    // It also flows into the tasks the loop starts (the heartbeat, a login waiting for its turn), which then don't wait.
+    private static readonly AsyncLocal<GatewayClient?> s_receiveLoop = new();
+
+    /// <summary>
+    /// The longest Dispose waits for the receive loop to end. Not used when Dispose is called from the receive loop
+    /// itself (an event handler), which can't end while it waits, or from a task the loop started; Dispose then
+    /// returns without waiting. Settable for tests.
+    /// </summary>
+    internal TimeSpan LoopStopWait { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>For tests: wraps each new socket once it is connected, so a test can make its sends fail or stall.</summary>
+    internal Func<WebSocket, WebSocket>? WrapSocket { get; set; }
+
+    /// <summary>For tests: whether the receive loop ran and has ended, so nothing reconnects from here on.</summary>
+    internal bool LoopEnded => _loopTask is { IsCompleted: true };
 
     internal int? ShardId { get; } = shardId;
     internal int? TotalShards { get; } = totalShards;
@@ -73,10 +124,52 @@ internal sealed partial class GatewayClient(
     public event EventHandler? Connected;
     public event EventHandler? SessionResumed;
     public event EventHandler<Exception?>? Disconnected;
+
+    /// <summary>
+    /// Raised on the receive loop whenever a session ends and the next connection logs in fresh: close 4007 or 4009,
+    /// a second 4003 in a row, or an INVALID_SESSION that can't be resumed. What was cached from the old session is
+    /// stale from here on; the new session's READY and GUILD_CREATEs follow.
+    /// </summary>
     public event EventHandler? SessionReset;
     public event EventHandler<Exception>? Error;
     public event EventHandler<MessageCreateEventRaw>? MessageCreate;
     public event EventHandler<InteractionCreateEvent>? InteractionCreate;
+
+    /// <summary>
+    /// Raises Error, each handler on its own. A handler that throws is ignored, so the receive loop, the heartbeat and
+    /// the sends that report through it carry on.
+    /// </summary>
+    private void RaiseError(Exception ex)
+    {
+        foreach (EventHandler<Exception> handler in Delegate.EnumerateInvocationList(Error))
+        {
+            try { handler(this, ex); }
+            catch { /* An Error handler that fails has nowhere left to report to */ }
+        }
+    }
+
+    /// <summary>
+    /// Raises Connected, SessionResumed or SessionReset, each handler on its own. One that throws is raised through
+    /// Error: it can't end the receive loop (and with it every reconnect) or keep the handlers after it from running.
+    /// </summary>
+    private void RaiseConnectionEvent(EventHandler? handlers)
+    {
+        foreach (EventHandler handler in Delegate.EnumerateInvocationList(handlers))
+        {
+            try { handler(this, EventArgs.Empty); }
+            catch (Exception ex) { RaiseError(ex); }
+        }
+    }
+
+    /// <summary>Raises Disconnected, each handler on its own, as <see cref="RaiseConnectionEvent"/> does.</summary>
+    private void RaiseDisconnected(Exception? reason)
+    {
+        foreach (EventHandler<Exception?> handler in Delegate.EnumerateInvocationList(Disconnected))
+        {
+            try { handler(this, reason); }
+            catch (Exception ex) { RaiseError(ex); }
+        }
+    }
 
     // Domain events (internal) to be surfaced by DiscordBot
     public event EventHandler<GuildCreateEvent>? GuildCreate;
@@ -146,11 +239,39 @@ internal sealed partial class GatewayClient(
     public event EventHandler<MessageEvent>? MessageReactionRemoveAll;
     public event EventHandler<ReactionEvent>? MessageReactionRemoveEmoji;
 
+    /// <summary>
+    /// Opens the connection and starts the receive loop, which owns it from then on. Throws InvalidOperationException
+    /// when the client was already started, and OperationCanceledException when <paramref name="cancellationToken"/> is
+    /// cancelled before the loop starts, and TimeoutException when the connection does not open within
+    /// <see cref="ConnectTimeout"/>; the socket is then closed and the client may be started again. When
+    /// <see cref="DisconnectAsync"/> ran while the socket was opening, the socket is closed and no loop starts (the
+    /// client is stopped for good); this returns normally.
+    /// </summary>
     public async Task ConnectAsync(CancellationToken cancellationToken)
     {
-        if (_loopTask != null) throw new InvalidOperationException("This gateway client has already been started.");
-        await ConnectSocketAsync(cancellationToken).ConfigureAwait(false);
-        _loopTask = Task.Run(() => ReceiveLoop(_internalCts.Token), cancellationToken);
+        if (Interlocked.CompareExchange(ref _started, 1, 0) != 0)
+            throw new InvalidOperationException("This gateway client has already been started.");
+        try
+        {
+            await ConnectSocketAsync(cancellationToken).ConfigureAwait(false);
+            // Cancelled after the socket opened: no loop would read it, so it is closed below instead of left open
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            try { _ws.Abort(); } catch { /* Abort can throw on a disposed socket, safe to ignore */ }
+            Volatile.Write(ref _started, 0);
+            throw;
+        }
+        if (!_autoReconnect)
+        {
+            // DisconnectAsync ran while the socket was opening and could only see the old socket: this one is closed
+            // here, cleanly, instead of staying open with nothing reading it until Dispose
+            await CloseStoppedSocketAsync().ConfigureAwait(false);
+            return;
+        }
+        // Not the caller's token: once the socket is open the loop must run, or nothing would read or close it
+        _loopTask = Task.Run(() => ReceiveLoop(StopToken), CancellationToken.None);
     }
 
     public async Task DisconnectAsync()
@@ -158,24 +279,49 @@ internal sealed partial class GatewayClient(
         try
         {
             _autoReconnect = false;
-            await _internalCts.CancelAsync();
             StopHeartbeat();
 
-            // A clean shutdown closes with 1000, which tells Discord the session is finished
-            ClientWebSocket ws = _ws;
-            if (ws.State == WebSocketState.Open)
+            // A clean shutdown closes with 1000, which tells Discord the session is finished. It is sent before the
+            // receive loop is cancelled: cancelling a pending receive aborts the socket, and no close frame would go out.
+            WebSocket ws = _ws;
+            if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
             {
                 using CancellationTokenSource timeout = new(CloseTimeout);
-                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "shutdown", timeout.Token).ConfigureAwait(false);
+                try
+                {
+                    await _writeLock.WaitAsync(timeout.Token).ConfigureAwait(false);
+                    try
+                    {
+                        await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "shutdown", timeout.Token).ConfigureAwait(false);
+                    }
+                    finally { _writeLock.Release(); }
+
+                    // Discord answers with its own close frame, which ends the receive loop. Not waited for when this runs
+                    // on that loop (from an event handler): it can't end while this waits, so the wait would only run
+                    // out the timeout. The cancel below then ends it once the handler returns.
+                    if (_loopTask is { } loop && !ReferenceEquals(s_receiveLoop.Value, this))
+                        await loop.WaitAsync(timeout.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+                {
+                    // No answer in time: the cancel below aborts the socket
+                }
+                catch (Exception ex)
+                {
+                    // The close failed (the connection was just reset, say): reported, and the stop below still runs, so
+                    // a send waiting for the session is failed as stopped instead of waiting out its limit
+                    RaiseError(ex);
+                }
             }
+            await StopAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            Error?.Invoke(this, ex);
+            RaiseError(ex);
         }
         finally
         {
-            Disconnected?.Invoke(this, null);
+            RaiseDisconnected(null);
         }
     }
 
@@ -185,7 +331,7 @@ internal sealed partial class GatewayClient(
         if (eventName is not null && RawDispatch is { } raw)
         {
             try { raw(eventName, data, sequence); }
-            catch (Exception ex) { Error?.Invoke(this, ex); }
+            catch (Exception ex) { RaiseError(ex); }
         }
 
         if (rawMode)
@@ -205,7 +351,7 @@ internal sealed partial class GatewayClient(
                     _sessionExpired = false;
                     Interlocked.Exchange(ref _reconnectAttempt, 0);
                     RecordResume();
-                    SessionResumed?.Invoke(this, EventArgs.Empty);
+                    RaiseConnectionEvent(SessionResumed);
                     break;
 
                 case "MESSAGE_CREATE":
@@ -215,7 +361,10 @@ internal sealed partial class GatewayClient(
                 // Guild events
                 case "GUILD_CREATE":
                     TrackGuildAdded(data);
-                    HandleGuildCreate(data);
+                    // An unavailable guild object ({"id", "unavailable": true}) has no name or other fields, so there is
+                    // nothing to announce; the full GUILD_CREATE follows when the guild is back.
+                    if (GetBoolOrNull(data, "unavailable") != true)
+                        HandleGuildCreate(data);
                     break;
                 case "GUILD_UPDATE":
                     GuildUpdate?.Invoke(this, ParseGuild(data));
@@ -340,7 +489,7 @@ internal sealed partial class GatewayClient(
                     TryEmitReactionEvent(data, MessageReactionRemove);
                     break;
                 case "MESSAGE_REACTION_REMOVE_ALL":
-                    TryEmitMessageDeleteEvent(data, MessageReactionRemoveAll);
+                    TryEmitReactionRemoveAllEvent(data, MessageReactionRemoveAll);
                     break;
                 case "MESSAGE_REACTION_REMOVE_EMOJI":
                     TryEmitReactionRemoveEmojiEvent(data, MessageReactionRemoveEmoji);
@@ -455,7 +604,7 @@ internal sealed partial class GatewayClient(
         catch (Exception ex)
         {
             // One bad payload must never take the receive loop down
-            Error?.Invoke(this, ex);
+            RaiseError(ex);
         }
     }
 
@@ -479,7 +628,7 @@ internal sealed partial class GatewayClient(
                     _sessionExpired = false;
                     Interlocked.Exchange(ref _reconnectAttempt, 0);
                     RecordResume();
-                    SessionResumed?.Invoke(this, EventArgs.Empty);
+                    RaiseConnectionEvent(SessionResumed);
                     break;
                 case "GUILD_CREATE":
                     TrackGuildAdded(data);
@@ -492,7 +641,7 @@ internal sealed partial class GatewayClient(
         }
         catch (Exception ex)
         {
-            Error?.Invoke(this, ex);
+            RaiseError(ex);
         }
     }
 
@@ -511,9 +660,13 @@ internal sealed partial class GatewayClient(
         _sessionExpired = false;
         Interlocked.Exchange(ref _reconnectAttempt, 0);
 
+        // The presence was too long to go in the login: it follows now that the session is ready
+        if (Interlocked.Exchange(ref _resendPresence, 0) == 1)
+            _ = ResendPresenceAsync();
+
         if (Interlocked.CompareExchange(ref _isReady, 1, 0) == 0)
         {
-            Connected?.Invoke(this, EventArgs.Empty);
+            RaiseConnectionEvent(Connected);
         }
     }
 
@@ -567,7 +720,8 @@ internal sealed partial class GatewayClient(
             GuildId = guildId,
             Members = ParseMembers(data, guild),
             ChunkIndex = GetIntOrNull(data, "chunk_index") ?? 0,
-            ChunkCount = GetIntOrNull(data, "chunk_count") ?? 1
+            ChunkCount = GetIntOrNull(data, "chunk_count") ?? 1,
+            Nonce = GetStringOrNull(data, "nonce")
         });
     }
 
@@ -655,6 +809,8 @@ internal sealed partial class GatewayClient(
             case 5:
                 List<TextInputValue> inputs = [];
                 CollectModalInputs(interactionData, inputs);
+                // A modal opened from a component carries the message that component was on
+                string? modalMessageId = data.TryGetProperty("message", out JsonElement modalMessageEl) ? GetStringOrNull(modalMessageEl, "id") : null;
 
                 InteractionCreate?.Invoke(this, evt with
                 {
@@ -663,7 +819,8 @@ internal sealed partial class GatewayClient(
                     {
                         CustomId = interactionData.GetProperty("custom_id").GetString()!,
                         Inputs = inputs,
-                        Resolved = ParseResolved(interactionData, parsedGuildId)
+                        Resolved = ParseResolved(interactionData, parsedGuildId),
+                        MessageId = modalMessageId
                     }
                 });
                 break;
@@ -676,16 +833,22 @@ internal sealed partial class GatewayClient(
         Interlocked.Exchange(ref _disposed, 1);
         _autoReconnect = false;
         try { _internalCts.Cancel(); } catch { /* Cancellation may throw, safe to ignore during cleanup */ }
+        CancelPendingLogIn();
+        // Sends waiting for room fail now with ObjectDisposedException
+        _sendBudget.Dispose();
         StopHeartbeat();
-        ClientWebSocket ws = _ws;
+        WebSocket ws = _ws;
         try { ws.Abort(); } catch { /* Abort can throw on a disposed socket, safe to ignore during cleanup */ }
-        if (_loopTask != null)
+        // Called from the receive loop (a handler), the loop can't end while this waits: it ends once this returns
+        if (_loopTask != null && !ReferenceEquals(s_receiveLoop.Value, this))
         {
-            try { _loopTask.Wait(TimeSpan.FromSeconds(5)); } catch { /* Task may fault or timeout, safe to ignore */ }
+            try { _loopTask.Wait(LoopStopWait); } catch { /* Task may fault or timeout, safe to ignore */ }
             try { _loopTask.Dispose(); } catch { /* Task disposal can throw, safe to ignore */ }
         }
         try { _ws.Dispose(); } catch { /* WebSocket disposal can throw, safe to ignore during cleanup */ }
         try { _internalCts.Dispose(); } catch { /* CTS disposal can throw, safe to ignore during cleanup */ }
-        try { _writeLock.Dispose(); } catch { /* SemaphoreSlim disposal can throw, safe to ignore during cleanup */ }
+        // _writeLock is not disposed: a send that holds it may still be finishing, and its Release would then throw
+        // ObjectDisposedException out of a call that reports its failures through Error. Without a wait handle
+        // (AvailableWaitHandle is never read) a SemaphoreSlim holds nothing that needs disposing.
     }
 }

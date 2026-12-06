@@ -43,10 +43,26 @@ public sealed class ShardInfo
     /// </summary>
     public int? Latency { get; init; }
 
+    private IReadOnlyList<ulong>? _guildIds;
+    private Func<IReadOnlyList<ulong>>? _readGuildIds;
+
     /// <summary>
-    /// IDs of the guilds Discord has placed on this shard.
+    /// IDs of the guilds Discord has placed on this shard. For bot.Shards and bot.GetShard they are copied from the shard
+    /// the first time this is read, and kept from then on, so a lookup that doesn't need them doesn't copy them.
     /// </summary>
-    public IReadOnlyList<ulong>? GuildIds { get; init; }
+    public IReadOnlyList<ulong>? GuildIds
+    {
+        get
+        {
+            if (_guildIds is null && _readGuildIds is { } read)
+                Interlocked.CompareExchange(ref _guildIds, read(), null);
+            return _guildIds;
+        }
+        init => _guildIds = value;
+    }
+
+    /// <summary>Where <see cref="GuildIds"/> is read from on first use.</summary>
+    internal Func<IReadOnlyList<ulong>>? GuildIdSource { init => _readGuildIds = value; }
 
     /// <summary>
     /// Gateway events (dispatches) this shard received per second, measured over the last second.

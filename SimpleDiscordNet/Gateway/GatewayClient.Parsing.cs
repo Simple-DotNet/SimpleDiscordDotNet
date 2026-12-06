@@ -131,6 +131,8 @@ internal sealed partial class GatewayClient
             Guild_Id = guildId ?? GetIdOrNull(obj, "guild_id"),
             Permission_Overwrites = overwrites,
             Flags = GetIntOrNull(obj, "flags"),
+            // Slow mode, so a cached channel can answer without a REST call
+            Rate_Limit_Per_User = GetIntOrNull(obj, "rate_limit_per_user"),
             Owner_Id = GetIdOrNull(obj, "owner_id"),
             Thread_Metadata = ParseThreadMetadata(obj),
             Available_Tags = ParseForumTags(obj),
@@ -146,18 +148,14 @@ internal sealed partial class GatewayClient
         return channels.EnumerateArray().Select(c => ParseChannel(c, guildId)).ToArray();
     }
 
-    private static DiscordEmoji[]? ParseEmojis(JsonElement parent)
+    private DiscordEmoji[]? ParseEmojis(JsonElement parent)
     {
         if (!parent.TryGetProperty("emojis", out JsonElement emojis) || emojis.ValueKind != JsonValueKind.Array)
             return null;
 
+        // Every field of the emoji (roles, creator, managed, available, ...) is kept, as GUILD_CREATE keeps them
         return emojis.EnumerateArray()
-            .Select(static e => new DiscordEmoji
-            {
-                Id = GetStringOrNull(e, "id"),
-                Name = GetStringOrNull(e, "name"),
-                Animated = e.TryGetProperty("animated", out JsonElement animated) && animated.ValueKind == JsonValueKind.True
-            })
+            .Select(e => e.Deserialize<DiscordEmoji>(json) ?? throw new JsonException("Emoji payload was null."))
             .ToArray();
     }
 
@@ -208,6 +206,7 @@ internal sealed partial class GatewayClient
         return new ApplicationCommandData
         {
             CommandId = Serialization.JsonIds.Read(data, "id"u8),
+            Type = GetIntOrNull(data, "type") ?? 0,
             Name = name,
             SubcommandGroup = subcommandGroup,
             Subcommand = subcommand,

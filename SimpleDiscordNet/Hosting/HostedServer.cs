@@ -21,6 +21,9 @@ public sealed class HostedServer
     private readonly ServerHosting _host;
     private readonly Channel<(string Name, byte[] Data)> _events = Channel.CreateUnbounded<(string, byte[])>(new UnboundedChannelOptions { SingleReader = true });
     private readonly CancellationTokenSource _cts = new();
+    // Read once, so a pump started after Stop (which disposes _cts) can still use the token
+    private readonly CancellationToken _stopping;
+    private int _stopped;
     private int _pumping;
     private long _waitingBytes;
     private long _dropped;
@@ -29,6 +32,7 @@ public sealed class HostedServer
     {
         _host = host;
         GuildId = guildId;
+        _stopping = _cts.Token;
     }
 
     /// <summary>Events dropped because the handlers fell more than ServerHostingOptions.MaxWaitingBytes behind.</summary>
@@ -39,19 +43,25 @@ public sealed class HostedServer
 
     /// <summary>
     /// This server's events, as Discord sent them. Handlers run one at a time, in order, off the receive loop.
-    /// ShardId is always 0: shard data isn't part of a scoped view.
+    /// ShardId is always 0: shard data isn't part of a scoped view. A handler that throws is reported through
+    /// DiscordEvents.Error, with the bot that hosts this server as the sender (this object when no bot is known).
     /// </summary>
     public event EventHandler<RawGatewayEvent>? EventReceived
     {
         add
         {
-            _eventReceived += value;
+            // Under a lock: two handlers added at once must both stay
+            lock (_handlersLock) _eventReceived += value;
             if (Interlocked.Exchange(ref _pumping, 1) == 0) _ = Task.Run(PumpAsync);
         }
-        remove => _eventReceived -= value;
+        remove
+        {
+            lock (_handlersLock) _eventReceived -= value;
+        }
     }
 
-    private EventHandler<RawGatewayEvent>? _eventReceived;
+    private readonly Lock _handlersLock = new();
+    private volatile EventHandler<RawGatewayEvent>? _eventReceived;
 
     /// <summary>
     /// A REST call for this server, checked like a hosted client's: calls aimed at another server are refused with 403.
@@ -67,28 +77,35 @@ public sealed class HostedServer
         return _host.CallAsync(GuildId, method.Method, path, query < 0 ? string.Empty : route[query..], jsonBody, jsonBody.IsEmpty ? null : "application/json", auditReason, ct);
     }
 
-    /// <summary>Copies the event only when something is listening, and drops it when the handlers are too far behind.</summary>
+    /// <summary>
+    /// Copies the event only when something is listening, and drops it when the handlers are too far behind. One event
+    /// over the limit still goes when nothing else is waiting.
+    /// </summary>
     internal void Enqueue(string name, ReadOnlySpan<byte> data)
     {
         if (_eventReceived is null) return;
-        if (Interlocked.Add(ref _waitingBytes, data.Length) > _host.Options.MaxWaitingBytes || !_events.Writer.TryWrite((name, data.ToArray())))
+        long waiting = Interlocked.Add(ref _waitingBytes, data.Length);
+        if ((waiting > _host.Options.MaxWaitingBytes && waiting != data.Length) || !_events.Writer.TryWrite((name, data.ToArray())))
         {
             Interlocked.Add(ref _waitingBytes, -data.Length);
             Interlocked.Increment(ref _dropped);
         }
     }
 
+    /// <summary>Ends the events; a handler running now finishes. Once only.</summary>
     internal void Stop()
     {
+        if (Interlocked.Exchange(ref _stopped, 1) != 0) return;
         _events.Writer.TryComplete();
         _cts.Cancel();
+        _cts.Dispose();
     }
 
     private async Task PumpAsync()
     {
         try
         {
-            await foreach ((string name, byte[] data) in _events.Reader.ReadAllAsync(_cts.Token).ConfigureAwait(false))
+            await foreach ((string name, byte[] data) in _events.Reader.ReadAllAsync(_stopping).ConfigureAwait(false))
             {
                 Interlocked.Add(ref _waitingBytes, -data.Length);
                 if (_eventReceived is not { } handlers) continue;
@@ -97,7 +114,8 @@ public sealed class HostedServer
                 foreach (EventHandler<RawGatewayEvent> handler in handlers.GetInvocationList().Cast<EventHandler<RawGatewayEvent>>())
                 {
                     try { handler(this, e); }
-                    catch (Exception ex) { DiscordEvents.RaiseError(this, ex); }
+                    // Raised as the bot's error when there is a bot, so [OnError] handlers get that bot's scope
+                    catch (Exception ex) { DiscordEvents.RaiseError((object?)_host.Bot ?? this, ex); }
                 }
             }
         }

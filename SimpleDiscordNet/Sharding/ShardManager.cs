@@ -42,8 +42,17 @@ internal sealed class ShardManager : IShardHost, IDisposable
     private readonly DiscordAddresses _addresses;
     private readonly bool _rawMode;
 
-    public ShardManager(ProtectedToken token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null, DiscordAddresses? addresses = null, bool rawMode = false)
+    /// <summary>
+    /// The cluster's login permit, set by a distributed worker. Each fresh login waits for this worker's own turn first
+    /// (the local limiter, unchanged) and then for the coordinator's permit, so no two workers log in a bucket closer
+    /// than the cluster's spacing. Null (the default, and in every single-process mode) means local spacing only.
+    /// </summary>
+    internal volatile IIdentifyPermit? Permit;
+
+    /// <param name="identifyInterval">The spacing of this process's own login turns per bucket; Discord's 5 seconds when null. Tests give a shorter one.</param>
+    public ShardManager(ProtectedToken token, DiscordIntents intents, JsonSerializerOptions json, NativeLogger logger, Action<string>? gatewayDebugLog = null, DiscordAddresses? addresses = null, bool rawMode = false, TimeSpan? identifyInterval = null)
     {
+        if (identifyInterval is { } interval) _identifyLimiter = new IdentifyRateLimiter(1, TimeProvider.System, TimeSpan.Zero, interval);
         _rawMode = rawMode;
         _addresses = addresses ?? DiscordAddresses.Default;
         _token = token;
@@ -61,8 +70,9 @@ internal sealed class ShardManager : IShardHost, IDisposable
         IdentifyRateLimiter current = _identifyLimiter;
         if (current.MaxConcurrency == Math.Max(1, maxConcurrency)) return;
 
-        // Identifies already sent through the old limiter still count toward Discord's 5 second window
-        _identifyLimiter = new IdentifyRateLimiter(maxConcurrency, notBefore: current.LatestNextIdentify);
+        // Identifies already sent through the old limiter still count toward Discord's 5 second window: the new one
+        // starts with the old one's remaining wait, on the monotonic clock
+        _identifyLimiter = current.Replace(maxConcurrency);
     }
 
     /// <summary>
@@ -73,7 +83,10 @@ internal sealed class ShardManager : IShardHost, IDisposable
     {
         if (_disposed) throw new ObjectDisposedException(nameof(ShardManager));
 
-        var shard = new Shard(shardId, totalShards, _token, _intents, _json, _logger, _gatewayDebugLog, (id, token) => _identifyLimiter.WaitAsync(id, token), _addresses, _rawMode);
+        // Each turn is spaced from the one before and from when that login really went out, through the current limiter,
+        // then the cluster's permit (when this is a distributed worker's manager) is asked for
+        var shard = new Shard(shardId, totalShards, _token, _intents, _json, _logger, _gatewayDebugLog, WaitForLoginTurnAsync, _addresses, _rawMode,
+            identifySent: LoginSent);
         if (!_shards.TryAdd(shardId, shard))
         {
             shard.Dispose();
@@ -97,12 +110,25 @@ internal sealed class ShardManager : IShardHost, IDisposable
         }
         catch
         {
-            // Only this instance: if it was stopped while connecting, a new one may have the same ID by now
-            _shards.TryRemove(KeyValuePair.Create(shardId, shard));
+            // Only this instance: if it was stopped while connecting, a new one may have the same ID by now.
+            // A shard StopShardAsync already removed has had ShardStopped raised there, so it isn't raised twice.
+            bool removedHere = _shards.TryRemove(KeyValuePair.Create(shardId, shard));
             shard.Dispose();
-            RaiseStopped(shard);
+            if (removedHere) RaiseStopped(shard);
             throw;
         }
+    }
+
+    private async Task WaitForLoginTurnAsync(int shardId, CancellationToken ct)
+    {
+        await _identifyLimiter.WaitAsync(shardId, ct).ConfigureAwait(false);
+        if (Permit is { } permit) await permit.WaitAsync(shardId, ct).ConfigureAwait(false);
+    }
+
+    private void LoginSent(int shardId)
+    {
+        _identifyLimiter.RecordSent(shardId);
+        Permit?.ReportSent(shardId);
     }
 
     Task IShardHost.StartAsync(int shardId, int totalShards, CancellationToken ct) => StartShardAsync(shardId, totalShards, ct);

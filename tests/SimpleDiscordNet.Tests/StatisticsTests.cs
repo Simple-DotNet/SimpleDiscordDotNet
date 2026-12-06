@@ -12,12 +12,16 @@ public class StatisticsCollectorTests
     public StatisticsCollectorTests() => _stats = new StatisticsCollector(id => _channels.TryGetValue(id, out ulong g) ? g : null, rawMode: false);
 
     // A snowflake made now, so the event delay is about 0
-    private static ulong NowId() => (ulong)(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 1420070400000) << 22;
+    private static ulong NowId() => AgoId(TimeSpan.Zero);
+
+    // A snowflake made this long ago, so the event delay is at least that
+    private static ulong AgoId(TimeSpan ago) => (ulong)(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - (long)ago.TotalMilliseconds - 1420070400000) << 22;
 
     [Fact]
     public void Events_are_counted_for_their_server_and_rates_come_from_the_loop()
     {
-        _stats.OnDispatch("MESSAGE_CREATE", Json.Parse($$"""{"id":"{{NowId()}}","guild_id":"7","channel_id":"40"}"""));
+        // Made 2 seconds ago: the delay is at least 2000 ms, so a delay that was never recorded (0) fails
+        _stats.OnDispatch("MESSAGE_CREATE", Json.Parse($$"""{"id":"{{AgoId(TimeSpan.FromSeconds(2))}}","guild_id":"7","channel_id":"40"}"""));
         _stats.OnDispatch("GUILD_UPDATE", Json.Parse("""{"id":"7","name":"x"}"""));
         _stats.OnDispatch("TYPING_START", Json.Parse("""{"channel_id":"1"}"""));
 
@@ -26,7 +30,7 @@ public class StatisticsCollectorTests
 
         Assert.Equal(2, server.Events);
         Assert.Equal(2, server.EventsPerSecond);
-        Assert.InRange(server.EventDelayMs, 0, 5000);
+        Assert.InRange(server.EventDelayMs, 2000, 600_000);
         Assert.Equal(1, _stats.ServerCount);
     }
 
@@ -74,33 +78,53 @@ public class StatisticsCollectorTests
     [Fact]
     public void The_first_reply_to_an_interaction_records_the_reply_time()
     {
+        // The reply time is read from the collector's clock, so the test moves a clock by hand
+        GatewayTestClock clock = new();
+        StatisticsCollector stats = new(_ => null, rawMode: false, clock);
         ulong id = NowId();
-        _stats.OnDispatch("INTERACTION_CREATE", Json.Parse($$"""{"id":"{{id}}","guild_id":"7","type":2}"""));
+        stats.OnDispatch("INTERACTION_CREATE", Json.Parse($$"""{"id":"{{id}}","guild_id":"7","type":2}"""));
 
-        _stats.Completed($"/interactions/{id}/token/callback", 204, Stopwatch.GetTimestamp());
-        _stats.Completed($"/interactions/{id}/token/callback", 400, Stopwatch.GetTimestamp());
-        _stats.Tick(1.0, []);
+        clock.Advance(TimeSpan.FromMilliseconds(1500));
+        stats.Completed($"/interactions/{id}/token/callback", 204, Stopwatch.GetTimestamp());
+        clock.Advance(TimeSpan.FromMilliseconds(500));
+        stats.Completed($"/interactions/{id}/token/callback", 400, Stopwatch.GetTimestamp());
+        stats.Tick(1.0, []);
 
-        ServerStatistics server = _stats.GetServer(7, 0, 0)!;
+        ServerStatistics server = stats.GetServer(7, 0, 0)!;
         Assert.Equal(1, server.InteractionsAnswered);
-        Assert.InRange(server.InteractionReplyMs, 0, 1000);
+        Assert.Equal(1500, server.InteractionReplyMs); // the first reply's time; the second one isn't counted
         Assert.Equal(0, server.MissedInteractions);
     }
 
     [Fact]
     public void A_warning_is_raised_once_a_minute_per_server_and_kind()
     {
+        GatewayTestClock clock = new();
+        StatisticsCollector stats = new(_ => null, rawMode: false, clock);
         List<StatisticsWarning> warnings = [];
-        _stats.Warning += warnings.Add;
+        stats.Warning += warnings.Add;
 
-        _stats.RateLimited("/guilds/7/roles", shared: false);
-        _stats.RateLimited("/guilds/7/roles", shared: false);
-        _stats.RateLimited("/guilds/8/roles", shared: false);
-        _stats.Tick(1.0, []);
+        stats.RateLimited("/guilds/7/roles", shared: false);
+        stats.RateLimited("/guilds/7/roles", shared: false);
+        stats.RateLimited("/guilds/8/roles", shared: false);
+        stats.Tick(1.0, []);
 
         Assert.Equal(2, warnings.Count);
         Assert.All(warnings, w => Assert.Equal(StatisticsWarningKind.RestRateLimited, w.Kind));
         Assert.Equal(new[] { 7UL, 8UL }, warnings.Select(w => w.GuildId!.Value).Order());
+
+        // Within the minute: the same server and kind is held back
+        clock.Advance(TimeSpan.FromSeconds(59));
+        stats.RateLimited("/guilds/7/roles", shared: false);
+        stats.Tick(1.0, []);
+        Assert.Equal(2, warnings.Count);
+
+        // Once the minute has passed it is raised again
+        clock.Advance(TimeSpan.FromSeconds(2));
+        stats.RateLimited("/guilds/7/roles", shared: false);
+        stats.Tick(1.0, []);
+        Assert.Equal(3, warnings.Count);
+        Assert.Equal(7UL, warnings[2].GuildId);
     }
 
     [Fact]

@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Net;
+using System.Net.WebSockets;
 using System.Reflection;
 using System.Text.Json;
 using SimpleDiscordNet.Core;
@@ -15,7 +17,7 @@ namespace SimpleDiscordNet.Tests;
 /// </summary>
 public class GatewayTrackingTests : IDisposable
 {
-    private readonly GatewayClient _gateway = new("token", DiscordIntents.Guilds, Json.Options, shardId: 0, totalShards: 1);
+    private readonly GatewayClient _gateway = new("token", DiscordIntents.Guilds, Json.Options, shardId: 0, totalShards: 1, useProxy: false);
 
     public void Dispose() => _gateway.Dispose();
 
@@ -93,7 +95,7 @@ public class ShardStatusTests : IDisposable
 
     public ShardStatusTests()
     {
-        _gateway = new GatewayClient("token", DiscordIntents.Guilds, Json.Options, gatewayUri: _server.Uri);
+        _gateway = new GatewayClient("token", DiscordIntents.Guilds, Json.Options, gatewayUri: _server.Uri, useProxy: false);
         _shard = new Shard(_gateway, 0, 1, new NativeLogger());
     }
 
@@ -157,34 +159,77 @@ public class ShardStatusTests : IDisposable
     [Fact]
     public async Task A_clean_disconnect_reports_disconnected()
     {
-        await ConnectAndIdentifyAsync();
+        FakeConnection connection = await ConnectAndIdentifyAsync();
+        Task<WebSocketCloseStatus?> closeSeen = connection.ReceiveCloseAsync(); // the server side reads on, so the close frame the gateway sends is seen
 
         await _shard.DisconnectAsync();
 
         Assert.Equal(ShardStatus.Disconnected, _shard.Status);
+        Assert.False(_gateway.WillReconnect);
+        Assert.NotNull(await closeSeen.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task A_gateway_that_disconnects_cleanly_on_its_own_is_reported_disconnected_by_the_shards_event_handler()
+    {
+        // Shard.DisconnectAsync sets the status itself afterwards, so the test above can't see the handler on the gateway's
+        // Disconnected event. Here the gateway is disconnected directly: the shard's status can only come from its handler
+        FakeConnection connection = await ConnectAndIdentifyAsync();
+        Task<WebSocketCloseStatus?> closeSeen = connection.ReceiveCloseAsync();
+        Assert.Equal(ShardStatus.Connected, _shard.Status);
+
+        await _gateway.DisconnectAsync();
+
+        await WaitForAsync(() => _shard.Status == ShardStatus.Disconnected);
+        Assert.False(_gateway.WillReconnect);
+        Assert.NotNull(await closeSeen.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     [Fact]
     public async Task Latency_is_measured_from_heartbeat_to_ack()
     {
-        FakeConnection connection = await ConnectAndIdentifyAsync(heartbeatIntervalMs: 500);
+        // The only heartbeat in this test is the one the server asks for: the connection's own first beat waits the whole
+        // interval (the longest one the client accepts, 300 s) instead of a random part of it, which could land before the
+        // request, go before the login and never be acked
+        _gateway.FirstHeartbeatFraction = static () => 1.0;
+        FakeConnection connection = await ConnectAndIdentifyAsync(heartbeatIntervalMs: GatewayClient.MaxHeartbeatIntervalMs);
 
+        // Time passes between the login and the heartbeat, so a latency taken from the login (or the connect) would
+        // be seen by the upper bound below
+        await Task.Delay(100);
+        Stopwatch sinceRequest = Stopwatch.StartNew();
+        await connection.SendAsync("""{"op":1,"d":null,"s":null,"t":null}""");
         await connection.ReceiveOpAsync(1);
+        // The gateway times from sending the heartbeat to receiving the ack with Stopwatch timestamps (the monotonic clock,
+        // GatewayClient.Metrics.cs), the clock the waits here use too. The wait starts after the heartbeat was received and
+        // ends before the ack is sent, so the latency is at least as long, however slow the machine.
+        Stopwatch waited = Stopwatch.StartNew();
         await Task.Delay(30);
+        waited.Stop();
         await connection.SendAsync("""{"op":11,"d":null,"s":null,"t":null}""");
 
         await WaitForAsync(() => _shard.Latency >= 0);
-        Assert.True(_shard.Latency >= 20, $"Latency was {_shard.Latency}ms");
+        sinceRequest.Stop();
+        int latency = _shard.Latency;
+        Assert.True(waited.ElapsedMilliseconds >= 1);
+        Assert.True(latency >= (int)waited.Elapsed.TotalMilliseconds, $"Latency was {latency}ms after a wait of {waited.Elapsed.TotalMilliseconds:F1}ms");
+        // The heartbeat was sent after the request was, and the ack was handled before this line: the latency can't be longer than that
+        Assert.True(latency <= (int)sinceRequest.Elapsed.TotalMilliseconds, $"Latency was {latency}ms, longer than the {sinceRequest.Elapsed.TotalMilliseconds:F1}ms since the heartbeat was asked for");
     }
 
     [Fact]
     public async Task Event_rates_are_per_second()
     {
+        // The shard's own clock is a fake one, so the second passes when the test says so and not when the machine gets to it
+        GatewayTestClock clock = new();
+        using Shard shard = new(_gateway, 0, 1, new NativeLogger(), clock);
         for (int i = 0; i < 5; i++)
             _gateway.HandleDispatch("TYPING_START", Json.Parse("""{"channel_id":"1","user_id":"2","timestamp":1}"""));
 
-        await WaitForAsync(() => _shard.EventsPerSecond > 0);
-        Assert.InRange(_shard.EventsPerSecond, 1, 5);
+        clock.Advance(TimeSpan.FromSeconds(1));
+
+        await WaitForAsync(() => shard.EventsPerSecond > 0);
+        Assert.Equal(5, shard.EventsPerSecond);
     }
 
     [Fact]
@@ -219,14 +264,19 @@ public class IdentifyLimiterReplacementTests
     [Fact]
     public async Task A_replacement_limiter_waits_for_the_old_ones_window()
     {
-        IdentifyRateLimiter old = new(maxConcurrency: 1);
+        // A manual clock: the wait parks on its timer until the test moves the clock, so nothing depends on speed. The
+        // replacement is made as the shard manager makes it, with Replace
+        Stage2SplitClock time = new();
+        IdentifyRateLimiter old = new(maxConcurrency: 1, time);
         await old.WaitAsync(0, CancellationToken.None);
 
-        IdentifyRateLimiter replacement = new(maxConcurrency: 2, notBefore: old.LatestNextIdentify);
+        IdentifyRateLimiter replacement = old.Replace(2);
         Task next = replacement.WaitAsync(1, CancellationToken.None);
-        await Task.Delay(200);
-
+        await Cluster.WaitUntilAsync(() => next.IsCompleted || time.PendingTimers == 1, TimeSpan.FromSeconds(5), () => $"{time.PendingTimers} timers");
         Assert.False(next.IsCompleted);
+
+        time.Advance(TimeSpan.FromSeconds(5));
+        await next.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     [Fact]
@@ -248,11 +298,12 @@ public class ShardCacheResetTests
     public void Resetting_one_shard_keeps_the_other_shards_guilds()
     {
         EntityCache cache = new();
-        // (id >> 22) % 2: 0 for the first, 1 for the second
-        ulong onShard0 = 0UL << 22;
+        // (id >> 22) % 2: 0 for the first (a nonzero id, so a cache that ignored id 0 couldn't pass), 1 for the second
+        ulong onShard0 = 2UL << 22;
         ulong onShard1 = 1UL << 22;
         cache.UpsertGuild(new DiscordGuild { Id = onShard0, Name = "a" });
         cache.UpsertGuild(new DiscordGuild { Id = onShard1, Name = "b" });
+        Assert.Equal(new[] { onShard1, onShard0 }.Order(), cache.SnapshotGuilds().Select(g => g.Id).Order()); // both are cached before the reset
 
         cache.RemoveGuildsForShard(0, 2);
 
@@ -295,6 +346,38 @@ public class BotShardTests
         bot.ClearShardSharing(55);
         Assert.Equal(ShardSharePermission.All, bot.GetShardSharing(55));
         Assert.Throws<ArgumentOutOfRangeException>(() => bot.ShareShardData(0, ShardSharePermission.All));
+    }
+
+    [Fact]
+    public void Sharing_everything_still_leaves_out_the_guild_IDs_and_the_host()
+    {
+        // Every field set, as a distributed worker's shard has them
+        ShardInfo full = new()
+        {
+            Id = 1, Total = 4, Status = ShardStatus.Ready, Latency = 40, GuildCount = 2, GuildIds = [7, 8],
+            EventsPerSecond = 3, CommandsPerSecond = 1, HostUrl = "http://10.0.0.5:5000",
+        };
+        ShardInfo shared = full.SharedWith(ShardSharePermission.All)!;
+        Assert.Equal((1, 4, ShardStatus.Ready, 40, 2, 3, 1),
+            (shared.Id, shared.Total, shared.Status, shared.Latency, shared.GuildCount, shared.EventsPerSecond, shared.CommandsPerSecond));
+        Assert.Null(shared.GuildIds);
+        Assert.Null(shared.HostUrl);
+
+        // Through the bot, shared with every server
+        using DiscordBot bot = DiscordBot.NewBuilder().WithToken("x").Build();
+        SimpleDiscordNet.Models.InteractionCreateEvent inServer = new() { Id = "1", Token = "t", ApplicationId = "2", GuildId = "55" };
+        bot.ShareShardDataWithAllServers(ShardSharePermission.All);
+        Assert.NotNull(bot.GetShard(0)!.GuildIds); // the owner sees them
+
+        ShardInfo viaHandler = bot.WithShardLookup(inServer).ShardLookup!()!;
+        Assert.Equal((0, 1), (viaHandler.Id, viaHandler.Total));
+        Assert.NotNull(viaHandler.Status);
+        Assert.NotNull(viaHandler.Latency);
+        Assert.NotNull(viaHandler.GuildCount);
+        Assert.NotNull(viaHandler.EventsPerSecond);
+        Assert.NotNull(viaHandler.CommandsPerSecond);
+        Assert.Null(viaHandler.GuildIds);
+        Assert.Null(viaHandler.HostUrl);
     }
 
     [Fact]
@@ -390,7 +473,11 @@ public class BulkOperationTests
         BulkBanResult? result = await fixture.Bot.BulkBanAsync(5UL, users);
 
         Assert.Equal(3, bodies.Count);
-        Assert.Equal([200, 200, 50], bodies.Select(b => JsonDocument.Parse(b).RootElement.GetProperty("user_ids").GetArrayLength()));
+        Assert.Equal([200, 200, 50], bodies.Select(b =>
+        {
+            using JsonDocument body = JsonDocument.Parse(b);
+            return body.RootElement.GetProperty("user_ids").GetArrayLength();
+        }));
         Assert.Equal(3, result!.Banned_Users.Length);
     }
 
@@ -457,9 +544,11 @@ public class BulkOperationTests
         fixture.Handler.Respond = _ => Forbidden();
         ulong[] users = Enumerable.Range(1, 450).Select(i => (ulong)i).ToArray();
 
-        Exception error = await Assert.ThrowsAnyAsync<Exception>(() => fixture.Bot.BulkBanAsync(5UL, users));
+        // Discord's refusal itself, not a BulkOperationException wrapping it or another failure
+        HttpRequestException error = await Assert.ThrowsAsync<HttpRequestException>(() => fixture.Bot.BulkBanAsync(5UL, users));
 
-        Assert.IsNotType<BulkOperationException<BulkBanResult>>(error);
+        Assert.Equal(HttpStatusCode.Forbidden, error.StatusCode);
+        Assert.Single(fixture.Handler.Requests); // nothing after the first batch
     }
 
     [Fact]

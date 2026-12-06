@@ -141,42 +141,61 @@ public sealed class ConvenienceCommands
     [ButtonHandler("limited")]
     public void Limited() => Runs++;
 
+    // The event handlers below run for every bot in the process (other test classes raise these events too), so each
+    // one records into its own collection or counter, never into Captured or Runs, and the tests look for their own value.
+
+    public static System.Collections.Concurrent.ConcurrentQueue<string> Welcomed { get; } = new();
+    public static System.Collections.Concurrent.ConcurrentQueue<ulong> PinnedChannels { get; } = new();
+    public static System.Collections.Concurrent.ConcurrentQueue<string> CreatedChannels { get; } = new();
+    public static System.Collections.Concurrent.ConcurrentQueue<string> RemovedGuilds { get; } = new();
+    public static System.Collections.Concurrent.ConcurrentQueue<string?> DropReasons { get; } = new();
+    private static int s_connected;
+    private static int s_votes;
+    public static int ConnectedCount => Volatile.Read(ref s_connected);
+    public static int VoteCount => Volatile.Read(ref s_votes);
+
     [OnMemberJoined]
     public Task WelcomeAsync(MemberEvent e)
     {
-        Captured = [e.User.Username];
+        Welcomed.Enqueue(e.User.Username);
         return Task.CompletedTask;
     }
 
     [OnEvent(nameof(DiscordEvents.ChannelPinsUpdated))]
-    public static void PinsChanged(ChannelPinsUpdateEvent e) => Captured = [e.ChannelId];
+    public static void PinsChanged(ChannelPinsUpdateEvent e) => PinnedChannels.Enqueue(e.ChannelId);
 
     [OnConnected]
-    public void Connected() => Runs += 100;
+    public void Connected() => Interlocked.Increment(ref s_connected);
 
     [OnMemberLeft]
     public void Broken(MemberEvent e) => throw new InvalidOperationException("event failed");
 
     [OnChannelCreated]
-    public void ChannelMade(ChannelEvent e) => Captured = [e.Channel.Name];
+    public void ChannelMade(ChannelEvent e) => CreatedChannels.Enqueue(e.Channel.Name);
 
     [OnGuildRemoved]
-    public void GuildGone(string guildId) => Captured = [guildId];
+    public void GuildGone(string guildId) => RemovedGuilds.Enqueue(guildId);
 
     [OnDisconnected]
-    public void Dropped(Exception? reason) => Captured = [reason?.Message];
+    public void Dropped(Exception? reason) => DropReasons.Enqueue(reason?.Message);
 
     [OnPollVoteAdded]
     [OnPollVoteRemoved]
-    public void Voted() => Runs += 1000;
+    public void Voted() => Interlocked.Increment(ref s_votes);
 
-    public static int ErrorRuns { get; set; }
+    public const string ErrorHandlerFailure = "the error handler failed too";
+
+    /// <summary>
+    /// Every exception the [OnError] handler was given, in order. Tests look for their own exception, so one raised by an
+    /// earlier test and handled late doesn't count for them.
+    /// </summary>
+    public static System.Collections.Concurrent.ConcurrentQueue<Exception> ErrorsHandled { get; } = new();
 
     [OnError]
     public void OnErrorEvent(Exception ex)
     {
-        ErrorRuns++;
-        throw new InvalidOperationException("the error handler failed too");
+        ErrorsHandled.Enqueue(ex);
+        throw new InvalidOperationException(ErrorHandlerFailure);
     }
 }
 
@@ -466,12 +485,14 @@ public class ConvenienceTests : IDisposable
     {
         _rest.Handler.Respond = _ => new HttpResponseMessage(HttpStatusCode.OK)
         {
-            Content = new StringContent("""{"id":"2","owner":{"id":"1"},"team":{"owner_user_id":"70","members":[{"role":"developer","user":{"id":"55"}},{"role":"read_only","user":{"id":"56"}}]}}""")
+            Content = new StringContent("""{"id":"2","owner":{"id":"1"},"team":{"owner_user_id":"70","members":[{"membership_state":2,"role":"developer","user":{"id":"55"}},{"membership_state":2,"role":"read_only","user":{"id":"56"}},{"membership_state":1,"role":"admin","user":{"id":"57"}}]}}""")
         };
 
         await RunAsync("owner-only");
         await RunAsync(Event("owner-only") with { Author = new Author { Id = 56, Username = "other" } });
         await RunAsync(Event("owner-only") with { Author = new Author { Id = 70, Username = "boss" } });
+        // Invited but not yet accepted (membership_state 1)
+        await RunAsync(Event("owner-only") with { Author = new Author { Id = 57, Username = "invited" } });
 
         Assert.Equal(2, ConvenienceCommands.Runs);
     }
@@ -592,23 +613,41 @@ public class ConvenienceTests : IDisposable
     {
         _rest.Handler.Respond = _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(Json.Message) };
         InteractionContext ctx = new(_rest.Rest, Event("x"));
+        // The buttons' wait runs on a clock that only moves when told to, so it can't run out while the test clicks
+        CommandsTestClock clock = new();
+        TimeSpan timeout = TimeSpan.FromMinutes(1);
+        InteractionContext.InteractiveTime = clock;
+        try
+        {
+            Task paging = ctx.PaginateAsync(["One", "Two"], timeout);
 
-        Task paging = ctx.PaginateAsync(["One", "Two"], TimeSpan.FromMilliseconds(400));
+            string next = await ButtonAsync(2);
+            JsonElement firstButtons = LastBody.GetProperty("data").GetProperty("components")[0].GetProperty("components");
+            Assert.True(firstButtons[0].GetProperty("disabled").GetBoolean());
+            Assert.Equal("1 / 2", firstButtons[1].GetProperty("label").GetString());
 
-        string next = await ButtonAsync(2);
-        JsonElement firstButtons = LastBody.GetProperty("data").GetProperty("components")[0].GetProperty("components");
-        Assert.True(firstButtons[0].GetProperty("disabled").GetBoolean());
-        Assert.Equal("1 / 2", firstButtons[1].GetProperty("label").GetString());
+            await ClickAsync(next);
+            await WaitForAsync(() => _rest.Handler.Requests.Count >= 2);
 
-        await ClickAsync(next);
-        await WaitForAsync(() => _rest.Handler.Requests.Count >= 2);
+            JsonElement update = LastBody;
+            Assert.Equal("Two", update.GetProperty("data").GetProperty("content").GetString());
+            Assert.True(update.GetProperty("data").GetProperty("components")[0].GetProperty("components")[2].GetProperty("disabled").GetBoolean());
+            Assert.False(paging.IsCompleted);
 
-        JsonElement update = LastBody;
-        Assert.Equal("Two", update.GetProperty("data").GetProperty("content").GetString());
-        Assert.True(update.GetProperty("data").GetProperty("components")[0].GetProperty("components")[2].GetProperty("disabled").GetBoolean());
-
-        await paging;
-        Assert.Equal(HttpMethod.Patch, _rest.Handler.Requests[^1].Method);
+            // Now the wait runs out: moved on until the session has ended (each page starts its own wait)
+            for (int i = 0; i < 500 && !paging.IsCompleted; i++)
+            {
+                clock.Advance(timeout);
+                await Task.Delay(10);
+            }
+            // Bounded, so a session that never ends fails the test with a message instead of hanging the run
+            await paging.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Equal(HttpMethod.Patch, _rest.Handler.Requests[^1].Method);
+        }
+        finally
+        {
+            InteractionContext.InteractiveTime = TimeProvider.System;
+        }
     }
 
     [Fact]
@@ -640,35 +679,41 @@ public class ConvenienceTests : IDisposable
     {
         DiscordEvents.RaiseMemberJoined(null, new MemberEvent
         {
-            Member = new DiscordMember { User = new DiscordUser { Id = 1, Username = "newbie" } },
-            User = new DiscordUser { Id = 1, Username = "newbie" },
+            Member = new DiscordMember { User = new DiscordUser { Id = 1, Username = "newbie-t6" } },
+            User = new DiscordUser { Id = 1, Username = "newbie-t6" },
             Guild = new DiscordGuild { Id = 2, Name = "g" }
         });
 
-        await WaitForAsync(() => ConvenienceCommands.Captured is ["newbie"]);
+        await WaitForAsync(() => ConvenienceCommands.Welcomed.Contains("newbie-t6"));
     }
 
     [Fact]
     public async Task OnEvent_works_with_static_handlers()
     {
-        DiscordEvents.RaiseChannelPinsUpdated(null, new ChannelPinsUpdateEvent { ChannelId = 77 });
+        DiscordEvents.RaiseChannelPinsUpdated(null, new ChannelPinsUpdateEvent { ChannelId = 770077 });
 
-        await WaitForAsync(() => ConvenienceCommands.Captured is [77UL]);
+        await WaitForAsync(() => ConvenienceCommands.PinnedChannels.Contains(770077UL));
     }
 
     [Fact]
     public async Task Handlers_without_a_parameter_work()
     {
+        int before = ConvenienceCommands.ConnectedCount;
+
         DiscordEvents.RaiseConnected(null);
 
-        await WaitForAsync(() => ConvenienceCommands.Runs >= 100);
+        await WaitForAsync(() => ConvenienceCommands.ConnectedCount > before);
     }
 
     [Fact]
     public async Task Exceptions_in_event_handlers_go_to_the_error_event()
     {
         Exception? received = null;
-        void OnError(object? sender, Exception ex) => received = ex;
+        // Only the [OnMemberLeft] handler's failure: an error another test raised can arrive here too
+        void OnError(object? sender, Exception ex)
+        {
+            if (ex.Message == "event failed") received = ex;
+        }
         DiscordEvents.Error += OnError;
         try
         {
@@ -692,14 +737,14 @@ public class ConvenienceTests : IDisposable
     public void Every_shortcut_attribute_is_named_after_its_event()
     {
         // The source generator works out the event from the attribute's name, so these have to match
-        Type[] shortcuts = typeof(OnEventAttribute).Assembly.GetExportedTypes()
-            .Where(t => t.IsSubclassOf(typeof(OnEventAttribute)))
+        Type[] shortcuts = typeof(EventAttribute).Assembly.GetExportedTypes()
+            .Where(t => t.IsSubclassOf(typeof(EventAttribute)) && t != typeof(OnEventAttribute))
             .ToArray();
 
         Assert.True(shortcuts.Length > 40);
         foreach (Type shortcut in shortcuts)
         {
-            OnEventAttribute attribute = (OnEventAttribute)Activator.CreateInstance(shortcut)!;
+            EventAttribute attribute = (EventAttribute)Activator.CreateInstance(shortcut)!;
             string expected = attribute.EventName == nameof(DiscordEvents.DirectMessageReceived)
                 ? "OnDirectMessageAttribute"
                 : $"On{attribute.EventName}Attribute";
@@ -713,19 +758,19 @@ public class ConvenienceTests : IDisposable
     {
         DiscordEvents.RaiseChannelCreated(null, new ChannelEvent
         {
-            Channel = new DiscordChannel { Id = 1, Name = "general", Type = 0 },
+            Channel = new DiscordChannel { Id = 1, Name = "general-t6", Type = 0 },
             Guild = new DiscordGuild { Id = 2, Name = "g" }
         });
 
-        await WaitForAsync(() => ConvenienceCommands.Captured is ["general"]);
+        await WaitForAsync(() => ConvenienceCommands.CreatedChannels.Contains("general-t6"));
     }
 
     [Fact]
     public async Task Shortcuts_work_with_events_that_send_a_string()
     {
-        DiscordEvents.RaiseGuildRemoved(null, "123");
+        DiscordEvents.RaiseGuildRemoved(null, "123987");
 
-        await WaitForAsync(() => ConvenienceCommands.Captured is ["123"]);
+        await WaitForAsync(() => ConvenienceCommands.RemovedGuilds.Contains("123987"));
     }
 
     [Fact]
@@ -733,23 +778,43 @@ public class ConvenienceTests : IDisposable
     {
         PollVoteAddedEvent vote = new() { ChannelId = 1, MessageId = 2, UserId = 3, AnswerId = 4 };
         PollVoteRemovedEvent unvote = new() { ChannelId = 1, MessageId = 2, UserId = 3, AnswerId = 4 };
+        int before = ConvenienceCommands.VoteCount;
 
         DiscordEvents.RaisePollVoteAdded(null, vote);
         DiscordEvents.RaisePollVoteRemoved(null, unvote);
 
-        await WaitForAsync(() => ConvenienceCommands.Runs >= 2000);
+        await WaitForAsync(() => ConvenienceCommands.VoteCount >= before + 2);
     }
 
     [Fact]
     public async Task A_failing_error_handler_doesnt_loop()
     {
-        ConvenienceCommands.ErrorRuns = 0;
+        InvalidOperationException boom = new("boom");
 
-        DiscordEvents.RaiseError(null, new InvalidOperationException("boom"));
+        DiscordEvents.RaiseError(null, boom);
 
-        await WaitForAsync(() => ConvenienceCommands.ErrorRuns >= 1);
-        await Task.Delay(100);
-        Assert.Equal(1, ConvenienceCommands.ErrorRuns);
+        await WaitForAsync(() => ConvenienceCommands.ErrorsHandled.Contains(boom));
+
+        // That the handler's own failure is never raised again is checked without a wait, on the task that runs it:
+        // the same method goes through the runner the generated code uses, and its task ends once the failure is handled
+        List<Exception> raised = [];
+        void OnError(object? sender, Exception ex)
+        {
+            if (ex.Message == ConvenienceCommands.ErrorHandlerFailure) lock (raised) raised.Add(ex);
+        }
+        InvalidOperationException second = new("second");
+        DiscordEvents.Error += OnError;
+        try
+        {
+            await GeneratedEvents.RunErrorHandlerAsync(() => { new ConvenienceCommands().OnErrorEvent(second); return ValueTask.CompletedTask; });
+        }
+        finally
+        {
+            DiscordEvents.Error -= OnError;
+        }
+
+        Assert.Contains(second, ConvenienceCommands.ErrorsHandled);
+        Assert.Empty(raised);
     }
 
     [Fact]
@@ -766,7 +831,8 @@ public class ConvenienceTests : IDisposable
     {
         using DiscordBot bot = DiscordBot.NewBuilder().WithToken("x").WithServices(new TestServices()).Build();
 
-        await RunAsync("injected");
+        // The bot that receives an interaction gives it its own services
+        await RunAsync(bot.WithShardLookup(Event("injected")));
 
         Assert.Equal("Hi from a service", LastContent());
     }
@@ -774,9 +840,13 @@ public class ConvenienceTests : IDisposable
     [Fact]
     public void Missing_services_give_a_helpful_error()
     {
-        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => HandlerServices.Get<ICloneable>());
+        using DiscordBot bot = DiscordBot.NewBuilder().WithToken("x").Build();
+
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => new HandlerServices(null, bot).Get<ICloneable>());
+        InvalidOperationException unbound = Assert.Throws<InvalidOperationException>(() => new HandlerServices(null, null).Get<ICloneable>());
 
         Assert.Contains("WithServices", error.Message);
+        Assert.Contains("without a bot", unbound.Message);
     }
 
     [Fact]

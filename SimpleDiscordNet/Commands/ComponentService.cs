@@ -30,25 +30,33 @@ internal sealed class ComponentService
         lock (_gate) Volatile.Write(ref _generated, [.. _generated, handler]);
     }
 
-    /// <summary>True if this bot handles the custom ID in that server: a waiting session button, a mapped handler or an attribute handler.</summary>
-    public bool Handles(string? guildId, string customId)
-        => InteractiveSessions.IsSessionButton(customId) || Find(guildId, customId, out _) is not null;
+    /// <summary>
+    /// True if this bot handles the custom ID in that server: a button of a session this bot (<paramref name="rest"/>,
+    /// its REST client) has open, a mapped handler or an attribute handler. A session button of another bot, such as
+    /// a hosted client's, isn't claimed.
+    /// </summary>
+    public bool Handles(string? guildId, string customId, RestClient rest)
+        => InteractiveSessions.IsOpenFor(rest, customId) || Find(guildId, customId, modal: false, componentType: null, out _) is not null;
 
     /// <summary>
     /// The handler for a custom ID. Handlers added while running come first (the server's own, then those for every
-    /// server); then an exact attribute ID wins, otherwise the match with the most fixed text.
+    /// server); then an exact attribute ID wins, otherwise the match with the most fixed text. Attribute handlers
+    /// only match the kind of interaction they are for (<see cref="ComponentHandler.Takes"/>): a [ButtonHandler] only a
+    /// button, a [ModalHandler] only a submitted modal. With neither <paramref name="modal"/> nor
+    /// <paramref name="componentType"/>, any kind matches.
     /// </summary>
-    private ComponentHandler? Find(string? guildId, string customId, out Dictionary<string, string>? idValues)
+    private ComponentHandler? Find(string? guildId, string customId, bool modal, int? componentType, out Dictionary<string, string>? idValues)
     {
         // An exact ID wins. Otherwise the match with the most fixed text wins, to avoid ambiguity
         ComponentHandler? gmatch = null;
         idValues = null;
         int bestLength = -1;
         // Handlers added while running come first: the server's own, then those for every server
-        if (_runtime is not null && !_runtime.IsEmpty && _runtime.TryGetComponent(guildId, customId, out ComponentHandler mapped))
+        if (_runtime is not null && !_runtime.IsEmpty && _runtime.TryGetComponent(guildId, customId, out ComponentHandler? mapped))
             gmatch = mapped;
         foreach (ComponentHandler h in gmatch is null ? Volatile.Read(ref _generated) : [])
         {
+            if (!h.Takes(modal, componentType)) continue;
             if (h.Template is { } template)
             {
                 if (template.LiteralLength > bestLength && template.Match(customId) is { } values)
@@ -76,6 +84,21 @@ internal sealed class ComponentService
         return gmatch;
     }
 
+    /// <summary>
+    /// The automatic deferral for a component or submitted modal. A button or menu defers as an update of its message
+    /// (type 6), or with a private "thinking" reply (type 5) for an [Ephemeral] handler. A form opened from a message's
+    /// button or menu defers like that button (type 6), so UpdateMessageAsync still edits the message; a form opened
+    /// from a command, or an [Ephemeral] handler, gets a "thinking" reply (type 5). Calling it again does nothing.
+    /// </summary>
+    private static Task DeferAsync(InteractionCreateEvent e, ComponentHandler handler, InteractionContext ctx, CancellationToken ct)
+    {
+        bool update = e.Type == InteractionType.MessageComponent ? !handler.DeferEphemeral : e.Modal?.MessageId is not null && !handler.DeferEphemeral;
+        return update ? ctx.DeferUpdateAsync(ct) : ctx.DeferAsync(ephemeral: handler.DeferEphemeral, ct);
+    }
+
+    /// <summary>The private reply when no handler is found. It doesn't repeat the custom ID the client sent.</summary>
+    internal const string NotFoundMessage = "❌ This isn't available any more.";
+
     public async Task HandleAsync(InteractionCreateEvent e, RestClient rest, CancellationToken ct)
     {
         // Determine custom_id based on interaction type
@@ -92,52 +115,49 @@ internal sealed class ComponentService
         if (InteractiveSessions.IsSessionButton(customId))
         {
             InteractionContext click = new(rest, e);
-            if (!InteractiveSessions.TryDeliver(customId, click))
+            if (!InteractiveSessions.TryDeliver(rest, customId, click))
             {
-                await click.RespondAsync("⌛ This has expired.", null, true, ct: ct).ConfigureAwait(false);
+                await click.RespondAsync(InteractiveSessions.ExpiredMessage, null, true, ct: ct).ConfigureAwait(false);
             }
             return;
         }
 
-        ComponentHandler? gmatch = Find(e.GuildId, customId, out Dictionary<string, string>? idValues);
+        bool modal = e.Type == InteractionType.ModalSubmit;
+        ComponentHandler? gmatch = Find(e.GuildId, customId, modal, modal ? null : e.Component?.ComponentType, out Dictionary<string, string>? idValues);
         if (gmatch is not null)
         {
             InteractionContext? ctx = null;
             bool deferred = false;
             try
             {
-                ctx = new InteractionContext(rest, e) { IdValues = idValues };
+                ctx = new InteractionContext(rest, e) { IdValues = idValues, Logger = _logger };
+                InteractionContext deferring = ctx;
+                ComponentHandler matched = gmatch;
 
-                if (!await CommandChecks.PassAsync(gmatch.Checks, ctx, ct).ConfigureAwait(false))
+                // A check that has to wait (one that calls Discord) defers first, to keep within Discord's 3 seconds
+                Func<Task>? deferFirst = gmatch.AutoDefer ? () => DeferAsync(e, matched, deferring, ct) : null;
+                if (!await CommandChecks.PassAsync(gmatch.Checks, ctx, ct, deferFirst).ConfigureAwait(false))
                     return;
 
-                if (e.Type == InteractionType.MessageComponent && gmatch.AutoDefer)
+                if (gmatch.AutoDefer && e.Type is InteractionType.MessageComponent or InteractionType.ModalSubmit)
                 {
-                    // If ephemeral, use DeferAsync (creates new response), otherwise DeferUpdateAsync (updates message)
-                    if (gmatch.DeferEphemeral)
-                    {
-                        await ctx.DeferAsync(ephemeral: true, ct).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await ctx.DeferUpdateAsync(ct).ConfigureAwait(false);
-                    }
+                    await DeferAsync(e, gmatch, ctx, ct).ConfigureAwait(false);
                     deferred = true;
                 }
                 await gmatch.Invoke(ctx, ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                _logger.Log(LogLevel.Error, $"Error executing component handler for '{customId}': {ex.Message}", ex);
+                _logger.Log(LogLevel.Error, $"Error executing component handler for '{LogText.Body(customId)}': {ex.Message}", ex);
 
                 // Send error response to Discord so user knows something went wrong
-                if (ctx is not null && !await CommandErrorHandlers.TryHandleAsync(ctx, ex, _logger).ConfigureAwait(false))
+                if (ctx is not null && !await CommandErrorHandlers.TryHandleAsync(ctx, ex, _logger, gmatch.Owner).ConfigureAwait(false))
                 {
                     try
                     {
-                        if (deferred)
+                        if (deferred || ctx.Acknowledged)
                         {
-                            // If already deferred, send followup
+                            // Deferred, or the handler already answered: a second answer goes as a followup
                             await ctx.FollowupAsync($"❌ An error occurred while handling this interaction.", null, true, ct).ConfigureAwait(false);
                         }
                         else
@@ -155,13 +175,13 @@ internal sealed class ComponentService
             return;
         }
 
-        _logger.Log(LogLevel.Debug, $"No generated component handler found for custom_id '{customId}'. Ensure the source generator is referenced and attributes are correct.");
+        _logger.Log(LogLevel.Debug, $"No generated component handler found for custom_id '{LogText.Body(customId)}'. Ensure the source generator is referenced and attributes are correct.");
 
-        // Send error response to Discord so it doesn't timeout
+        // Send error response to Discord so it doesn't timeout. The reply doesn't repeat the custom ID: the log has it
         try
         {
             InteractionContext ctx = new InteractionContext(rest, e);
-            await ctx.RespondAsync($"❌ Component handler not found: `{customId}`", null, true, ct: ct).ConfigureAwait(false);
+            await ctx.RespondAsync(NotFoundMessage, null, true, ct: ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

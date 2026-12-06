@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 
 namespace SimpleDiscordNet.Sharding;
@@ -11,9 +12,15 @@ namespace SimpleDiscordNet.Sharding;
 /// <summary>
 /// A cluster call that got an answer other than success. <see cref="StatusCode"/> says which.
 /// </summary>
-internal sealed class ClusterHttpException(HttpStatusCode statusCode, string message) : Exception(message)
+internal sealed class ClusterHttpException(HttpStatusCode statusCode, string message, string? detail = null) : Exception(message)
 {
     public HttpStatusCode StatusCode { get; } = statusCode;
+
+    /// <summary>
+    /// The reason the other side gave in its signed error reply, cleaned and cut to <see cref="ShardHttpClient.MaxDetailLength"/>
+    /// characters, or null when the reply gave none that could be read. Already part of <see cref="Exception.Message"/>.
+    /// </summary>
+    public string? Detail { get; } = detail;
 }
 
 /// <summary>
@@ -28,16 +35,28 @@ internal sealed class ShardHttpClient : IDisposable
 {
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
 
+    /// <summary>How long an unused connection is kept: shorter than <see cref="ShardHttpServer.IdleTimeout"/>.</summary>
+    internal static readonly TimeSpan PooledIdle = TimeSpan.FromSeconds(10);
+
     private readonly HttpClient _http;
+    private readonly SocketsHttpHandler _handler;
     private readonly JsonSerializerOptions _json;
     private readonly byte[] _key;
     private readonly ConcurrentDictionary<string, Lazy<Task<ClusterSession>>> _sessions = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>The handler every call goes through, so a test can read its settings (such as <see cref="SocketsHttpHandler.UseProxy"/>).</summary>
+    internal SocketsHttpHandler HandlerForTests => _handler;
+
     public ShardHttpClient(string clusterSecret)
     {
         ClusterCrypto.ThrowIfUnsupported();
-        // Each call sets its own timeout
-        _http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        // Each call sets its own timeout. Redirects aren't followed: a reply that isn't from the address called is an
+        // error, so no one can steer a signed call to another address. An unused connection is let go before the other
+        // side's idle time (ShardHttpServer.IdleTimeout) ends, so a call isn't sent on one that side is closing.
+        // The cluster's own machines are called by their listen addresses, never through a proxy: a system proxy would not
+        // reach them, and would carry the cluster's signed calls
+        _handler = new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false, PooledConnectionIdleTimeout = PooledIdle };
+        _http = new HttpClient(_handler) { Timeout = Timeout.InfiniteTimeSpan };
         _key = ClusterAuth.KeyFromSecret(clusterSecret);
         _json = new JsonSerializerOptions(Serialization.DiscordJsonContext.Default.Options)
         {
@@ -101,20 +120,85 @@ internal sealed class ShardHttpClient : IDisposable
             }
 
             if ((int)status is < 200 or > 299)
-                throw new ClusterHttpException(status, $"{method} {uri.GetLeftPart(UriPartial.Path)} returned {(int)status}");
+            {
+                string? detail = ErrorDetail(session, status, reply, timeMs, nonce);
+                throw new ClusterHttpException(status, $"{method} {uri.GetLeftPart(UriPartial.Path)} returned {(int)status}{(detail is null ? string.Empty : $": {detail}")}", detail);
+            }
 
             return ClusterCrypto.Decrypt(session.ReceiveKey, reply, ClusterCrypto.ResponseContext((int)status, nonce, timeMs))
                 ?? throw new ClusterHttpException(status, $"Response from {uri.GetLeftPart(UriPartial.Path)} couldn't be decrypted with the session key");
         }
     }
 
-    /// <summary>The session for an address, agreeing one when there is none or it is due for renewal. Callers share one exchange.</summary>
+    /// <summary>The most characters of an error reply's reason kept in a <see cref="ClusterHttpException"/>.</summary>
+    internal const int MaxDetailLength = 200;
+
+    /// <summary>
+    /// The "error" text of a refused call's reply, so the caller can say why. The reply's signature was checked before this
+    /// (see IsAuthentic), so the text is the other side's own. A reply sent on the session is decrypted first; one the
+    /// other side had no session for (an unknown session, a failed key exchange) is plain JSON. Control characters, the
+    /// line and paragraph separators (U+2028, U+2029) and invisible formatting characters are dropped (see <see cref="CleanDetail"/>) and the text is cut to
+    /// <see cref="MaxDetailLength"/> characters. Null when there is no readable text.
+    /// </summary>
+    private string? ErrorDetail(ClusterSession session, HttpStatusCode status, byte[] reply, long timeMs, string nonce)
+    {
+        try
+        {
+            byte[] plain = ClusterCrypto.Decrypt(session.ReceiveKey, reply, ClusterCrypto.ResponseContext((int)status, nonce, timeMs)) ?? reply;
+            string? text = JsonSerializer.Deserialize<HttpErrorResponse>(plain, _json)?.error;
+            if (string.IsNullOrWhiteSpace(text)) return null;
+
+            return CleanDetail(text);
+        }
+        catch (Exception ex) when (ex is JsonException or CryptographicException or ArgumentException or FormatException)
+        {
+            return null; // a reply that isn't the usual error body: the status says enough
+        }
+    }
+
+    /// <summary>
+    /// The text of a reply's reason as kept: control characters, the line and paragraph separators (U+2028, U+2029),
+    /// invisible formatting characters and unpaired surrogates dropped, judged per character (rune), so a formatting
+    /// character above U+FFFF (a tag character such as U+E0041) goes as well, cut to <see cref="MaxDetailLength"/> UTF-16
+    /// characters with "..." after it. Null when nothing is left.
+    /// </summary>
+    internal static string? CleanDetail(string text)
+    {
+        StringBuilder clean = new();
+        for (int i = 0; i < text.Length;)
+        {
+            bool valid = Rune.DecodeFromUtf16(text.AsSpan(i), out Rune rune, out int consumed) == System.Buffers.OperationStatus.Done;
+            consumed = Math.Max(1, consumed);
+            int start = i;
+            i += consumed;
+            if (!valid || ClusterId.IsInvisible(rune) || rune.Value is 0x2028 or 0x2029) continue;
+            if (clean.Length + consumed > MaxDetailLength)
+            {
+                clean.Append("...");
+                break;
+            }
+            clean.Append(text, start, consumed);
+        }
+        return clean.Length == 0 ? null : clean.ToString();
+    }
+
+    /// <summary>
+    /// The session for an address, agreeing one when there is none or it is due for renewal. Callers share one exchange.
+    /// An exchange that failed after the caller that started it stopped waiting is dropped here, so the next call
+    /// agrees a new one rather than getting the old failure.
+    /// </summary>
     private async Task<ClusterSession> GetSessionAsync(string authority, CancellationToken ct)
     {
         while (true)
         {
             Lazy<Task<ClusterSession>> entry = _sessions.GetOrAdd(authority, a => new Lazy<Task<ClusterSession>>(() => HelloAsync(a)));
             Task<ClusterSession> task = entry.Value;
+            if (task.IsFaulted || task.IsCanceled)
+            {
+                _sessions.TryRemove(KeyValuePair.Create(authority, entry));
+                entry = _sessions.GetOrAdd(authority, a => new Lazy<Task<ClusterSession>>(() => HelloAsync(a)));
+                task = entry.Value;
+            }
             ClusterSession session;
             try
             {
@@ -165,6 +249,8 @@ internal sealed class ShardHttpClient : IDisposable
         try
         {
             hello = JsonSerializer.Deserialize<ClusterHelloReply>(reply, _json) ?? throw new JsonException("empty reply");
+            // "key": null or "session": null pass the required check; they are refused here like any unreadable reply
+            if (hello.key is null || !ClusterCrypto.IsSessionId(hello.session)) throw new JsonException("missing key or session");
             serverKey = Convert.FromBase64String(hello.key);
         }
         catch (Exception ex) when (ex is JsonException or FormatException)
@@ -191,10 +277,13 @@ internal sealed class ShardHttpClient : IDisposable
         request.Headers.Add(ClusterAuth.TimeHeader, timeMs.ToString(CultureInfo.InvariantCulture));
         request.Headers.Add(ClusterAuth.NonceHeader, nonce);
         if (session is not null) request.Headers.Add(ClusterCrypto.SessionHeader, session.Id);
+        // The length and the body's hash are signed with the headers, so the receiver checks them before it reads the body
+        request.Headers.Add(ClusterAuth.BodyHashHeader, ClusterAuth.BodyHash(sent.Span));
         request.Headers.Add(ClusterAuth.SignatureHeader, ClusterAuth.SignRequest(_key, method.Method, uri.PathAndQuery, timeMs, nonce, sent.Span, session?.Id));
         if (method != HttpMethod.Get || !sent.IsEmpty)
         {
             request.Content = new ReadOnlyMemoryContent(sent);
+            request.Content.Headers.ContentLength = sent.Length;
             request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(session is null ? "application/json" : "application/octet-stream");
         }
 

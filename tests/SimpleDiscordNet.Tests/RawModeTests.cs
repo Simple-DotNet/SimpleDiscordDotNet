@@ -1,4 +1,5 @@
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using SimpleDiscordNet.Core;
@@ -56,8 +57,21 @@ public class RawModeGatewayTests : IDisposable
     }
 }
 
+[Collection(nameof(StaticEventsCollection))] // one test subscribes to the static DiscordEvents.Error
 public class RawModeBotTests
 {
+    private static object? Field(object owner, string name)
+        => (owner.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic) ?? throw new MissingFieldException(owner.GetType().Name, name)).GetValue(owner);
+
+    /// <summary>Where raw mode lands in a bot: the bot's flag, its cache, and the gateway or shard manager it made.</summary>
+    private static (bool Bot, bool CacheOff, bool Connections) RawModeOf(DiscordBot bot)
+    {
+        bool connections = Field(bot, "_gateway") is GatewayClient gateway
+            ? gateway.RawMode
+            : (bool)Field(Field(bot, "_shardManager") ?? throw new InvalidOperationException("The bot has neither a gateway nor a shard manager."), "_rawMode")!;
+        return ((bool)Field(bot, "_rawMode")!, ((EntityCache)Field(bot, "_cache")!).Disabled, connections);
+    }
+
     [Fact]
     public void A_disabled_cache_stores_nothing()
     {
@@ -75,9 +89,17 @@ public class RawModeBotTests
     {
         using DiscordBot built = DiscordBot.NewBuilder().WithToken("x").WithShards(2).WithRawMode().Build();
         using DiscordBot fromOptions = DiscordBot.FromOptions(new DiscordBotOptions { Token = "x", RawMode = true });
+        using DiscordBot normalSharded = DiscordBot.NewBuilder().WithToken("x").WithShards(2).Build();
+        using DiscordBot normal = DiscordBot.FromOptions(new DiscordBotOptions { Token = "x" });
 
         Assert.Empty(built.Shards);
         Assert.Single(fromOptions.Shards);
+        // Raw mode reaches the bot, its cache and the connections it makes: the shard manager from the builder, the
+        // single gateway from options. Bots without it, built the same ways, have none of it.
+        Assert.Equal((true, true, true), RawModeOf(built));
+        Assert.Equal((true, true, true), RawModeOf(fromOptions));
+        Assert.Equal((false, false, false), RawModeOf(normalSharded));
+        Assert.Equal((false, false, false), RawModeOf(normal));
     }
 
     [Fact]
@@ -85,8 +107,12 @@ public class RawModeBotTests
     {
         using DiscordBot bot = DiscordBot.NewBuilder().WithToken("x").WithRawMode().Build();
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => bot.SendRawToShardAsync(1, 3, "{}"u8.ToArray()));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => bot.SetShardPresenceAsync(1, "online"));
+        // Refused for that reason: not because the one connection it has (shard 0) isn't running
+        InvalidOperationException send = await Assert.ThrowsAsync<InvalidOperationException>(() => bot.SendRawToShardAsync(1, 3, "{}"u8.ToArray()));
+        Assert.Equal("This process doesn't run shard 1.", send.Message);
+
+        InvalidOperationException presence = await Assert.ThrowsAsync<InvalidOperationException>(() => bot.SetShardPresenceAsync(1, "online"));
+        Assert.Equal("This process doesn't run shard 1.", presence.Message);
     }
 
     [Fact]

@@ -32,19 +32,65 @@ internal sealed class StatisticsCollector : IRestObserver
     private readonly Func<ulong, ulong?> _channelToGuild;
     private readonly bool _rawMode;
 
-    // 10 one-minute buckets of 401, 403 and 429 replies
+    // 10 one-minute buckets of 401, 403 and 429 replies, and the minute each holds. The lock keeps a count made at the
+    // turn of a minute from being wiped by the reset of its bucket
     private readonly long[] _invalidByMinute = new long[10];
     private readonly long[] _invalidMinuteStamp = new long[10];
+    private readonly Lock _invalidLock = new();
+
+    /// <summary>
+    /// A server's statistics are dropped when nothing was counted for it for this long and no connection in this
+    /// process has it. A server on one of this process's connections keeps its statistics however quiet it is.
+    /// Checked every <see cref="IdleCheckSeconds"/> seconds.
+    /// </summary>
+    internal static readonly TimeSpan IdleServerLimit = TimeSpan.FromMinutes(10);
+    internal const double IdleCheckSeconds = 60;
+
+    // Only the loop reads and writes this
+    private double _sinceIdleCheck;
 
     private long _restCalls;
     private long _rest429s;
 
+    // REST calls and 429s per shard since the bot started. Unlike the per-server counts they are never dropped, so a
+    // shard's totals don't fall when one of its servers' statistics are
+    private readonly ConcurrentDictionary<int, ShardRestCounters> _restByShard = new();
+
+    /// <summary>
+    /// The shard a server is on, under the shard count of the moment, or null while the count isn't known. Set by the
+    /// bot; a call made while it (or its answer) is null isn't counted for any shard.
+    /// </summary>
+    internal Func<ulong, int?>? ShardOf { get; set; }
+
+    /// <summary>
+    /// REST calls about a shard's servers, and how many Discord answered with 429, since the bot started. A call is
+    /// counted for the shard its server was on when it was made.
+    /// </summary>
+    public (long Calls, long RateLimited) GetShardRest(int shardId)
+        => _restByShard.TryGetValue(shardId, out ShardRestCounters? counters)
+            ? (Interlocked.Read(ref counters.Calls), Interlocked.Read(ref counters.RateLimited))
+            : (0, 0);
+
+    private ShardRestCounters? ShardCounters(ulong guildId)
+    {
+        if (ShardOf?.Invoke(guildId) is not { } shard) return null;
+        return _restByShard.TryGetValue(shard, out ShardRestCounters? found) ? found : _restByShard.GetOrAdd(shard, static _ => new ShardRestCounters());
+    }
+
+    // Times the waits for interaction replies, stamps warnings and spaces the traffic-control failure log
+    private readonly TimeProvider _time;
+
+    // When a failure of traffic control's check was last logged, or null before the first
+    private DateTimeOffset? _trafficErrorLoggedAt;
+
     /// <param name="channelToGuild">Finds a channel's server, from the cache; returns null when not known.</param>
     /// <param name="rawMode">In raw mode another program may answer interactions, so missing replies aren't counted.</param>
-    public StatisticsCollector(Func<ulong, ulong?> channelToGuild, bool rawMode)
+    /// <param name="time">The clock; tests pass one they move themselves.</param>
+    public StatisticsCollector(Func<ulong, ulong?> channelToGuild, bool rawMode, TimeProvider? time = null)
     {
         _channelToGuild = channelToGuild;
         _rawMode = rawMode;
+        _time = time ?? TimeProvider.System;
     }
 
     /// <summary>Moves heavy servers between stages once a second. Set by the bot.</summary>
@@ -63,10 +109,13 @@ internal sealed class StatisticsCollector : IRestObserver
         {
             long minute = Environment.TickCount64 / 60_000;
             long total = 0;
-            for (int i = 0; i < _invalidByMinute.Length; i++)
+            lock (_invalidLock)
             {
-                if (minute - Volatile.Read(ref _invalidMinuteStamp[i]) < _invalidByMinute.Length)
-                    total += Interlocked.Read(ref _invalidByMinute[i]);
+                for (int i = 0; i < _invalidByMinute.Length; i++)
+                {
+                    if (minute - _invalidMinuteStamp[i] < _invalidByMinute.Length)
+                        total += _invalidByMinute[i];
+                }
             }
             return (int)Math.Min(int.MaxValue, total);
         }
@@ -103,7 +152,7 @@ internal sealed class StatisticsCollector : IRestObserver
             Interlocked.Increment(ref counters.DelayCount);
 
             if (name == "INTERACTION_CREATE")
-                _waitingReplies[id] = (Stopwatch.GetTimestamp(), guildId);
+                _waitingReplies[id] = (_time.GetTimestamp(), guildId);
         }
     }
 
@@ -121,11 +170,16 @@ internal sealed class StatisticsCollector : IRestObserver
         if (status is 401 or 403)
             CountInvalid();
 
-        // The first reply to an interaction is a POST to /interactions/{id}/{token}/callback
-        if (route.StartsWith("/interactions/", StringComparison.Ordinal) && ReadSegmentId(route, "/interactions/".Length) is var interactionId and > 0
+        // The first reply to an interaction is a POST to /interactions/{id}/{token}/callback. Only one Discord accepted
+        // answers it: a refused one (404 once the token expired, 400 for a bad reply, or no answer at all) leaves the
+        // interaction waiting, so a later reply that is accepted in time still counts, and the loop counts it as
+        // missed once its 3 seconds are over.
+        if (status is >= 200 and < 300
+            && route.StartsWith("/interactions/", StringComparison.Ordinal) && ReadSegmentId(route, "/interactions/".Length) is var interactionId and > 0
             && _waitingReplies.TryRemove(interactionId, out var waiting))
         {
-            double replyMs = Stopwatch.GetElapsedTime(waiting.ReceivedAt).TotalMilliseconds;
+            // Measured when Discord's answer arrived, so it includes the reply's own round trip
+            double replyMs = _time.GetElapsedTime(waiting.ReceivedAt).TotalMilliseconds;
             ServerCounters server = For(waiting.GuildId);
             Interlocked.Add(ref server.ReplyMsTotal, (long)replyMs);
             Interlocked.Increment(ref server.Replies);
@@ -145,6 +199,8 @@ internal sealed class StatisticsCollector : IRestObserver
         Interlocked.Add(ref counters.RestMsTotal, elapsedMs);
         if (status == 0 || (status >= 400 && status != 429))
             Interlocked.Increment(ref counters.RestErrors);
+        if (ShardCounters(guildId) is { } shard)
+            Interlocked.Increment(ref shard.Calls);
     }
 
     public void RateLimited(string route, bool shared)
@@ -156,6 +212,8 @@ internal sealed class StatisticsCollector : IRestObserver
         if (guildId == 0) return;
 
         Interlocked.Increment(ref For(guildId).Rest429s);
+        if (ShardCounters(guildId) is { } shard)
+            Interlocked.Increment(ref shard.RateLimited);
         Warn(StatisticsWarningKind.RestRateLimited, null, guildId, 1, 0,
             $"Discord rate-limited a REST call for server {guildId} ({RestRoute.Redact(route)}).");
     }
@@ -166,7 +224,7 @@ internal sealed class StatisticsCollector : IRestObserver
         if (Warning is null) return;
         _warnings.Enqueue(new StatisticsWarning
         {
-            Kind = kind, ShardId = shardId, GuildId = guildId, Value = value, Limit = limit, Message = message, Timestamp = DateTimeOffset.UtcNow
+            Kind = kind, ShardId = shardId, GuildId = guildId, Value = value, Limit = limit, Message = message, Timestamp = _time.GetUtcNow()
         });
     }
 
@@ -199,13 +257,21 @@ internal sealed class StatisticsCollector : IRestObserver
 
     internal void Tick(double seconds, IEnumerable<(int ShardId, GatewayClient Gateway)> shards)
     {
+        List<(int ShardId, GatewayClient Gateway)> connections = [.. shards];
         foreach (ServerCounters counters in _servers.Values)
             counters.Sample(seconds);
 
-        long now = Stopwatch.GetTimestamp();
+        _sinceIdleCheck += Math.Max(0, seconds);
+        if (_sinceIdleCheck >= IdleCheckSeconds)
+        {
+            _sinceIdleCheck = 0;
+            DropIdleServers(connections);
+        }
+
+        long now = _time.GetTimestamp();
         foreach ((ulong id, (long receivedAt, ulong guildId)) in _waitingReplies)
         {
-            double waitedMs = Stopwatch.GetElapsedTime(receivedAt, now).TotalMilliseconds;
+            double waitedMs = _time.GetElapsedTime(receivedAt, now).TotalMilliseconds;
             if (waitedMs <= ReplyDeadlineMs || !_waitingReplies.TryRemove(id, out _)) continue;
             if (_rawMode) continue;
 
@@ -214,7 +280,7 @@ internal sealed class StatisticsCollector : IRestObserver
                 $"A command in server {guildId} got no reply within 3 seconds.");
         }
 
-        foreach ((int shardId, GatewayClient gateway) in shards)
+        foreach ((int shardId, GatewayClient gateway) in connections)
         {
             (int used, int limit) = gateway.GetSendWindow();
             if (used >= limit * 0.9)
@@ -227,16 +293,60 @@ internal sealed class StatisticsCollector : IRestObserver
             Warn(StatisticsWarningKind.InvalidRequestsHigh, null, null, invalid, 10_000,
                 $"{invalid} replies of 401, 403 or 429 in 10 minutes; Discord blocks the IP address at 10,000.");
 
-        try
+        if (Traffic is { } traffic)
         {
-            Traffic?.Evaluate(_servers, invalid, DateTimeOffset.UtcNow);
-        }
-        catch (Exception)
-        {
-            // A failure here must not stop the statistics; the next second tries again
+            try
+            {
+                traffic.Evaluate(_servers, invalid, _time.GetUtcNow());
+            }
+            catch (Exception ex)
+            {
+                // A failure here must not stop the statistics; the next second tries again. It is logged, at most
+                // once a minute, so traffic control failing every second is seen without flooding the log
+                ReportTrafficError(traffic, ex);
+            }
         }
 
         RaiseWarnings();
+    }
+
+    /// <summary>Logs a failure of traffic control's check through its log, unless one was logged in the last minute.</summary>
+    private void ReportTrafficError(TrafficControl traffic, Exception ex)
+    {
+        DateTimeOffset now = _time.GetUtcNow();
+        if (_trafficErrorLoggedAt is { } last && now - last < WarningGap) return;
+        _trafficErrorLoggedAt = now;
+        try
+        {
+            traffic.Log?.Invoke($"Traffic control's check of the servers failed: {ex.Message} It is tried again every second; this is logged at most once a minute.", ex);
+        }
+        catch (Exception)
+        {
+            // A log that fails has nowhere left to report to, and must not stop the statistics
+        }
+    }
+
+    /// <summary>
+    /// Drops the statistics of servers with nothing counted for <see cref="IdleServerLimit"/> that no connection here
+    /// has, so servers the bot left without a GUILD_DELETE being seen here, or that were only named in REST calls,
+    /// don't stay for the life of the bot. A count made while a server is dropped may be lost.
+    /// </summary>
+    private void DropIdleServers(List<(int ShardId, GatewayClient Gateway)> connections)
+    {
+        double limit = IdleServerLimit.TotalSeconds;
+        foreach ((ulong guildId, ServerCounters counters) in _servers)
+        {
+            if (counters.IdleSeconds < limit) continue;
+            bool onConnection = false;
+            foreach ((_, GatewayClient gateway) in connections)
+            {
+                if (!gateway.HasGuild(guildId)) continue;
+                onConnection = true;
+                break;
+            }
+            // Only this entry: a new one made meanwhile for the same server stays
+            if (!onConnection) _servers.TryRemove(KeyValuePair.Create(guildId, counters));
+        }
     }
 
     private void RaiseWarnings()
@@ -259,20 +369,30 @@ internal sealed class StatisticsCollector : IRestObserver
         // Forget old entries so a bot in many servers doesn't keep one per server for ever
         if (_lastWarned.Count > 1000)
         {
-            DateTimeOffset cutoff = DateTimeOffset.UtcNow - WarningGap;
+            DateTimeOffset cutoff = _time.GetUtcNow() - WarningGap;
             foreach (var entry in _lastWarned.Where(e => e.Value < cutoff).ToList())
                 _lastWarned.Remove(entry.Key);
         }
     }
 
+    /// <summary>
+    /// Counts one refused call in this minute's bucket. The bucket is reset and its minute set in one step under the
+    /// lock, so a count made by another thread at the turn of the minute can't land between them and be wiped. Only
+    /// 401, 403 and 429 replies get here, so the lock is rarely taken.
+    /// </summary>
     private void CountInvalid()
     {
         long minute = Environment.TickCount64 / 60_000;
         int slot = (int)(minute % _invalidByMinute.Length);
-        long stamp = Volatile.Read(ref _invalidMinuteStamp[slot]);
-        if (stamp != minute && Interlocked.CompareExchange(ref _invalidMinuteStamp[slot], minute, stamp) == stamp)
-            Interlocked.Exchange(ref _invalidByMinute[slot], 0);
-        Interlocked.Increment(ref _invalidByMinute[slot]);
+        lock (_invalidLock)
+        {
+            if (_invalidMinuteStamp[slot] != minute)
+            {
+                _invalidMinuteStamp[slot] = minute;
+                _invalidByMinute[slot] = 0;
+            }
+            _invalidByMinute[slot]++;
+        }
     }
 
     private ServerCounters For(ulong guildId)
@@ -302,6 +422,12 @@ internal sealed class StatisticsCollector : IRestObserver
     private static ulong ReadId(JsonElement data, ReadOnlySpan<byte> property) => Serialization.JsonIds.Read(data, property);
 }
 
+/// <summary>One shard's REST totals, added to with Interlocked on any thread.</summary>
+internal sealed class ShardRestCounters
+{
+    public long Calls, RateLimited;
+}
+
 /// <summary>
 /// One server's counts. The fields are added to with Interlocked on any thread; the Recent and Previous
 /// fields belong to the statistics loop.
@@ -311,8 +437,11 @@ internal sealed class ServerCounters
     public long Events, GatewaySends, RestCalls, Rest429s, RestErrors, RestMsTotal;
     public long DelayMsTotal, DelayCount, Replies, ReplyMsTotal, SlowReplies, MissedInteractions, Messages;
 
-    private long _prevEvents, _prevRestCalls, _prevRestMs, _prevDelayMs, _prevDelayCount, _prevReplies, _prevReplyMs, _prevRestCount, _prevMessages;
+    private long _prevEvents, _prevRestCalls, _prevRestMs, _prevDelayMs, _prevDelayCount, _prevReplies, _prevReplyMs, _prevRestCount, _prevMessages, _prevActivity;
     private int _eventsPerSecond;
+
+    /// <summary>Seconds since anything was counted for the server, as of the last <see cref="Sample"/>. Only the statistics loop uses it.</summary>
+    public double IdleSeconds { get; private set; }
     private double _restMs, _delayMs, _replyMs, _restRateShort, _restRateLong, _messageRate;
     // Messages per channel, kept only while the server is held back, to find its busiest channels for slow mode
     private ConcurrentDictionary<ulong, long>? _channelMessages;
@@ -354,6 +483,18 @@ internal sealed class ServerCounters
 
     public void Sample(double seconds)
     {
+        long activity = Interlocked.Read(ref Events) + Interlocked.Read(ref GatewaySends) + Interlocked.Read(ref RestCalls)
+            + Interlocked.Read(ref Rest429s) + Interlocked.Read(ref Replies) + Interlocked.Read(ref MissedInteractions);
+        if (activity != _prevActivity)
+        {
+            _prevActivity = activity;
+            IdleSeconds = 0;
+        }
+        else if (seconds > 0)
+        {
+            IdleSeconds += seconds;
+        }
+
         long events = Interlocked.Read(ref Events);
         if (seconds > 0)
             Volatile.Write(ref _eventsPerSecond, (int)Math.Round((events - _prevEvents) / seconds));

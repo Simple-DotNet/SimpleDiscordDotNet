@@ -16,6 +16,9 @@ internal sealed class IdentifyPayload
     public IdentifyConnectionProperties properties { get; set; } = new();
     public int intents { get; set; }
     public int[]? shard { get; set; }
+
+    // The presence the session starts with: the last one the bot asked for on this connection, left out when none
+    public JsonElement? presence { get; set; }
 }
 
 internal sealed class IdentifyConnectionProperties
@@ -58,6 +61,7 @@ internal sealed class RequestGuildMembersPayload
     public string guild_id { get; set; } = string.Empty;
     public string query { get; set; } = string.Empty; // empty string = all members
     public int limit { get; set; } = 0; // 0 = all members
+    public string? nonce { get; set; } // echoed in every GUILD_MEMBERS_CHUNK of this request; Discord allows up to 32 bytes
 }
 
 internal sealed class GatewayPayload
@@ -78,8 +82,8 @@ internal sealed class UpdatePresencePayload
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public long? since { get; set; }
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public BotActivity[]? activities { get; set; }
+    // Listed without "?" in Discord's presence update object, so always written: an empty array when there are none
+    public BotActivity[] activities { get; set; } = [];
     public string status { get; set; } = "online";
     public bool afk { get; set; }
 }

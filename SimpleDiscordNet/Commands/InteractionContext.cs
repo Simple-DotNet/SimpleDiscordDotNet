@@ -15,8 +15,14 @@ public sealed partial class InteractionContext
     private readonly InteractionCreateEvent _evt;
     private volatile bool _deferred;
     private volatile bool _deferredUpdate;
-    private bool _deferredEphemeral;
+    private volatile bool _deferredEphemeral;
     private int _responded;
+    /// <summary>
+    /// 1 once the original response holds an answer, so later answers are new followup messages: the "thinking"
+    /// message of a deferral (type 5) was edited into the first answer, or deleted for a private first answer after a
+    /// public deferral, or the app edited or deleted the original response itself.
+    /// </summary>
+    private int _originalAnswered;
 
     // Cached parsed ChannelId for O(1) lookup in Channel property
     private readonly ulong? _channelIdUlong;
@@ -52,9 +58,12 @@ public sealed partial class InteractionContext
     public Entities.DiscordGuild? Guild => _evt.Guild;
 
     /// <summary>
-    /// The channel entity if available in cache.
+    /// The channel entity if it is in the cache of the bot that received the interaction (with several bots in one
+    /// process, each one's own; outside a bot, the DiscordContext's).
     /// </summary>
-    public Entities.DiscordChannel? Channel => _channelIdUlong.HasValue ? Context.DiscordContext.GetChannel(_channelIdUlong.Value) : null;
+    public Entities.DiscordChannel? Channel => _channelIdUlong is not { } id ? null
+        : Bot is { } bot ? bot.CachedChannel(id)
+        : Context.DiscordContext.GetChannel(id);
 
     /// <summary>
     /// What the bot's owner shares about the receiving shard for this server, or null. Handlers get it only
@@ -67,6 +76,15 @@ public sealed partial class InteractionContext
 
     /// <summary>The bot's named user lists, for [RequireUserList] checks.</summary>
     internal NamedIdLists? UserLists => _evt.UserLists;
+
+    /// <summary>The bot that received the interaction, whose handler class instances run it; null outside a bot.</summary>
+    internal DiscordBot? Bot => _evt.Bot;
+
+    /// <summary>
+    /// The logger of the service that handles this interaction, for checks that have something to tell the app's
+    /// developer (a [RequireRole] name that more than one role has); null when the context was made without one.
+    /// </summary>
+    internal Logging.NativeLogger? Logger { get; init; }
 
     // Expose the raw event for maximum flexibility
     public InteractionCreateEvent Event => _evt;
@@ -93,6 +111,12 @@ public sealed partial class InteractionContext
     public ulong? BotPermissions => _evt.AppPermissions;
 
     internal RestClient Rest => _rest;
+
+    /// <summary>
+    /// True once the interaction has an answer or one is being sent (a reply, a deferral, an update or a modal), so
+    /// anything more has to go as a followup: a second RespondAsync before a deferral sends nothing.
+    /// </summary>
+    internal bool Acknowledged => _deferred || _deferredUpdate || Volatile.Read(ref _responded) == 1;
 
     /// <summary>The named parts of a component ID that matched a pattern such as "vote:{pollId}".</summary>
     internal Dictionary<string, string>? IdValues { get; init; }
@@ -129,9 +153,11 @@ public sealed partial class InteractionContext
     }
 
     /// <summary>
-    /// Sends an immediate response using a MessageBuilder.
-    /// Automatically defers and sends as followup when file attachments are present
-    /// (Discord does not support files on initial interaction responses).
+    /// Sends the answer using a MessageBuilder. Before anything else answered the interaction, this is the response
+    /// itself; a message with files is sent as a deferral and then the message.
+    /// After a deferral (type 5), the first answer replaces the "thinking" message, keeping its visibility; a private
+    /// (ephemeral) first answer after a public deferral deletes the "thinking" message and is sent as a private followup,
+    /// because Discord can't make an existing message private. After the first answer, each answer is a new followup.
     /// Example: await ctx.RespondAsync(new MessageBuilder().WithContent("Hello").WithEmbed(embed));
     /// </summary>
     public Task RespondAsync(MessageBuilder builder, bool ephemeral = false, CancellationToken ct = default)
@@ -139,11 +165,11 @@ public sealed partial class InteractionContext
         MessagePayload payload = builder.Build();
         var files = builder.GetFiles();
         bool hasFiles = files is not null && files.Count > 0;
-        int? flags = (ephemeral || _deferredEphemeral) ? 1 << 6 : null;
+        int? flags = (ephemeral || _deferredEphemeral) ? EphemeralFlag : null;
 
         if (_deferred || _deferredUpdate)
         {
-            return SendFollowupAsync(BuildWebhookRequest(payload, flags), files, ct);
+            return AnswerAfterAcknowledgeAsync(BuildWebhookRequest(payload, flags), files, ct);
         }
 
         if (Interlocked.Exchange(ref _responded, 1) == 1)
@@ -155,13 +181,15 @@ public sealed partial class InteractionContext
         }
 
         InteractionResponse resp = new() { type = 4, data = BuildInteractionData(payload, flags) };
-        return _rest.PostInteractionCallbackAsync(InteractionId, InteractionToken, resp, ct);
+        return PostResponseAsync(resp, ct);
     }
 
     /// <summary>
-    /// Sends an immediate response to the interaction with text and/or embed.
-    /// Automatically defers and sends as followup when a file attachment is present
-    /// (Discord does not support files on initial interaction responses).
+    /// Sends the answer with text and/or embed. Before anything else answered the interaction, this is the response
+    /// itself; a message with a file is sent as a deferral and then the message.
+    /// After a deferral (type 5), the first answer replaces the "thinking" message, keeping its visibility; a private
+    /// (ephemeral) first answer after a public deferral deletes the "thinking" message and is sent as a private followup,
+    /// because Discord can't make an existing message private. After the first answer, each answer is a new followup.
     /// For complex responses, use RespondAsync(MessageBuilder) instead.
     /// Example: await ctx.RespondAsync("Hello, world!");
     /// Example: await ctx.RespondAsync(embed: myEmbed); // Embed only, no text
@@ -170,7 +198,7 @@ public sealed partial class InteractionContext
     public Task RespondAsync(string content = "", EmbedBuilder? embed = null, bool ephemeral = false,
         string? fileName = null, ReadOnlyMemory<byte>? fileData = null, CancellationToken ct = default)
     {
-        int? flags = (ephemeral || _deferredEphemeral) ? 1 << 6 : null;
+        int? flags = (ephemeral || _deferredEphemeral) ? EphemeralFlag : null;
         bool hasFiles = fileName is not null && fileData.HasValue;
         Embed[]? embeds = embed is null ? null : [embed.Build()];
 
@@ -185,7 +213,7 @@ public sealed partial class InteractionContext
             if (hasFiles)
                 req.attachments = [new AttachmentReference(0, fileName!)];
             var filesList = hasFiles ? new List<(string, ReadOnlyMemory<byte>)> { (fileName!, fileData!.Value) } : null;
-            return SendFollowupAsync(req, filesList, ct);
+            return AnswerAfterAcknowledgeAsync(req, filesList, ct);
         }
 
         if (Interlocked.Exchange(ref _responded, 1) == 1)
@@ -211,36 +239,62 @@ public sealed partial class InteractionContext
             flags = flags
         };
         InteractionResponse resp = new() { type = 4, data = data };
-        return _rest.PostInteractionCallbackAsync(InteractionId, InteractionToken, resp, ct);
+        return PostResponseAsync(resp, ct);
     }
 
     /// <summary>
     /// Defers the interaction response to allow more processing time (type 5).
     /// Use this for slash commands when you need longer than 3 seconds before sending a message.
-    /// Prefer calling this explicitly or annotating the handler with [Defer] if you want the SDK to do it automatically.
+    /// The SDK defers a command by itself unless the handler has [NoDefer]; call this in a [NoDefer] handler to choose yourself when and how (ephemeral or not) to defer.
     /// </summary>
     public Task DeferAsync(bool ephemeral = false, CancellationToken ct = default)
     {
         if (Interlocked.Exchange(ref _responded, 1) == 1)
             return Task.CompletedTask;
 
-        InteractionResponseData data = new() { flags = ephemeral ? 1 << 6 : null };
-        InteractionResponse resp = new() { type = 5, data = data };
-        Task task = _rest.PostInteractionCallbackAsync(InteractionId, InteractionToken, resp, ct);
-        return task.ContinueWith(t =>
-        {
-            if (t.IsCompletedSuccessfully)
-            {
-                _deferred = true;
-                _deferredEphemeral = ephemeral;
-            }
-            else
-            {
-                Interlocked.Exchange(ref _responded, 0);
-            }
+        return DeferCoreAsync(ephemeral, ct);
+    }
 
-            t.GetAwaiter().GetResult();
-        }, ct);
+    /// <summary>
+    /// How long a first answer (a deferral, a message, an update or a modal: type 5, 6, 4, 7 or 9) may take once it is on its way. The caller's token can stop it before it is
+    /// sent, but not after: a call stopped half way (the reply's body is read with the same token, after Discord has
+    /// already said yes) leaves it unknown whether the interaction was answered, and the answer that follows would go
+    /// as a second callback, which Discord refuses.
+    /// </summary>
+    private static readonly TimeSpan DeferralLimit = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Posts a first answer. Stops at once if <paramref name="ct"/> is already cancelled; once it is on its way it ends
+    /// with Discord's answer or <see cref="DeferralLimit"/>, so a success is never lost to a cancel.
+    /// </summary>
+    private async Task PostCallbackAsync(object body, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        using CancellationTokenSource limit = new(DeferralLimit);
+        await _rest.PostInteractionCallbackAsync(InteractionId, InteractionToken, body, limit.Token).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Posts the deferral and records it once Discord took it, whatever happens to <paramref name="ct"/> afterwards, so
+    /// a later answer goes where a deferred interaction's answer has to go. A failed post can be tried again.
+    /// </summary>
+    private async Task DeferCoreAsync(bool ephemeral, CancellationToken ct)
+    {
+        InteractionResponseData data = new() { flags = ephemeral ? EphemeralFlag : null };
+        InteractionResponse resp = new() { type = 5, data = data };
+        try
+        {
+            await PostCallbackAsync(resp, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _responded, 0);
+            throw;
+        }
+
+        // The visibility first: a reader that sees the deferral sees its visibility too
+        _deferredEphemeral = ephemeral;
+        _deferred = true;
     }
 
     /// <summary>
@@ -251,7 +305,9 @@ public sealed partial class InteractionContext
         => DeferAsync(ephemeral, ct);
 
     /// <summary>
-    /// Sends a follow-up message for a previously deferred interaction.
+    /// Sends a follow-up message for an interaction that was already answered or deferred. Without
+    /// <paramref name="ephemeral"/>, it is private when the deferral was. The first answer after a deferral (type 5)
+    /// replaces the "thinking" message, as <see cref="RespondAsync(string, EmbedBuilder?, bool, string?, ReadOnlyMemory{byte}?, CancellationToken)"/> does.
     /// Example: await ctx.FollowupAsync("Here's more info");
     /// Example: await ctx.FollowupAsync(embed: myEmbed); // Embed only, no text
     /// </summary>
@@ -262,20 +318,21 @@ public sealed partial class InteractionContext
         {
             content = content,
             embeds = embed is null ? null : [embed.Build()],
-            flags = effectiveEphemeral ? 1 << 6 : null
+            flags = effectiveEphemeral ? EphemeralFlag : null
         };
-        return _rest.PostWebhookFollowupAsync(ApplicationId, InteractionToken, payload, ct);
+        return AnswerAfterAcknowledgeAsync(payload, null, ct);
     }
 
     /// <summary>
-    /// Sends a follow-up message using a MessageBuilder. Supports file attachments.
+    /// Sends a follow-up message using a MessageBuilder. Supports file attachments. The first answer after a deferral
+    /// (type 5) replaces the "thinking" message, as <see cref="RespondAsync(MessageBuilder, bool, CancellationToken)"/> does.
     /// Example: await ctx.FollowupAsync(new MessageBuilder().WithContent("Here's a file").AddFile("doc.pdf", bytes));
     /// </summary>
     public Task FollowupAsync(MessageBuilder builder, bool? ephemeral = null, CancellationToken ct = default)
     {
         bool effectiveEphemeral = ephemeral ?? _deferredEphemeral;
         MessagePayload payload = builder.Build();
-        return SendFollowupAsync(BuildWebhookRequest(payload, effectiveEphemeral ? 1 << 6 : null), builder.GetFiles(), ct);
+        return AnswerAfterAcknowledgeAsync(BuildWebhookRequest(payload, effectiveEphemeral ? EphemeralFlag : null), builder.GetFiles(), ct);
     }
 
     /// <summary>
@@ -296,7 +353,7 @@ public sealed partial class InteractionContext
             content = content,
             embeds = embed is null ? null : [embed.Build()]
         };
-        return _rest.PatchWebhookMessageAsync<Entities.DiscordMessage>(ApplicationId, InteractionToken, messageId, payload, ct);
+        return EditFollowupCoreAsync(messageId, payload, null, ct);
     }
 
     /// <summary>
@@ -313,8 +370,12 @@ public sealed partial class InteractionContext
     /// Deletes a followup message.
     /// Example: await ctx.DeleteFollowupAsync(messageId);
     /// </summary>
-    public Task DeleteFollowupAsync(string messageId, CancellationToken ct = default)
-        => _rest.DeleteWebhookMessageAsync(ApplicationId, InteractionToken, messageId, ct);
+    public async Task DeleteFollowupAsync(string messageId, CancellationToken ct = default)
+    {
+        await _rest.DeleteWebhookMessageAsync(ApplicationId, InteractionToken, messageId, ct).ConfigureAwait(false);
+        // With the original response gone, a later answer can't replace it: it is a new followup
+        if (messageId == OriginalMessage) Interlocked.Exchange(ref _originalAnswered, 1);
+    }
 
     /// <summary>
     /// Edits the original interaction response.
@@ -345,26 +406,28 @@ public sealed partial class InteractionContext
         if (Interlocked.Exchange(ref _responded, 1) == 1)
             return Task.CompletedTask;
 
+        return DeferUpdateCoreAsync(ct);
+    }
+
+    /// <summary>Posts the deferred update and records it once Discord took it; a failed post can be tried again.</summary>
+    private async Task DeferUpdateCoreAsync(CancellationToken ct)
+    {
         InteractionResponse resp = new() { type = 6, data = null };
-        Task task = _rest.PostInteractionCallbackAsync(InteractionId, InteractionToken, resp, ct);
-        return task.ContinueWith(t =>
+        try
         {
-            if (t.IsCompletedSuccessfully)
-            {
-                _deferredUpdate = true;
-            }
-            else
-            {
-                Interlocked.Exchange(ref _responded, 0);
-            }
-            t.GetAwaiter().GetResult();
-        }, ct);
+            await PostCallbackAsync(resp, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _responded, 0);
+            throw;
+        }
+        _deferredUpdate = true;
     }
 
     /// <summary>
     /// Updates the original message in response to a component interaction.
-    /// Automatically defers the update (type 6) when a file attachment is present
-    /// (Discord does not support files on type 7 interaction callbacks).
+    /// A file attachment is sent as a deferred update (type 6) and then an edit of the message.
     /// Example: await ctx.UpdateMessageAsync("Updated!", fileData: imageBytes, fileName: "chart.png");
     /// </summary>
     public Task UpdateMessageAsync(string content, IEnumerable<IComponent>? components = null,
@@ -399,13 +462,12 @@ public sealed partial class InteractionContext
 
         InteractionResponseData data = new() { content = content, components = comps };
         InteractionResponse resp = new() { type = 7, data = data };
-        return _rest.PostInteractionCallbackAsync(InteractionId, InteractionToken, resp, ct);
+        return PostResponseAsync(resp, ct);
     }
 
     /// <summary>
     /// Updates the original message in response to a component interaction using a MessageBuilder.
-    /// Automatically defers the update (type 6) when file attachments are present
-    /// (Discord does not support files on type 7 interaction callbacks).
+    /// File attachments are sent as a deferred update (type 6) and then an edit of the message.
     /// Example: await ctx.UpdateMessageAsync(new MessageBuilder().WithContent("Updated").WithButton("OK", "ok_btn"));
     /// </summary>
     public Task UpdateMessageAsync(MessageBuilder builder, CancellationToken ct = default)
@@ -428,7 +490,7 @@ public sealed partial class InteractionContext
         }
 
         InteractionResponse resp = new() { type = 7, data = BuildInteractionData(payload, null) };
-        return _rest.PostInteractionCallbackAsync(InteractionId, InteractionToken, resp, ct);
+        return PostResponseAsync(resp, ct);
     }
 
     /// <summary>
@@ -455,7 +517,7 @@ public sealed partial class InteractionContext
     public Task OpenModalAsync(string customId, string title, CancellationToken ct = default, params IComponent[] actionRows)
     {
         if (Interlocked.Exchange(ref _responded, 1) == 1)
-            throw new InvalidOperationException("Cannot open a modal after the interaction has already been acknowledged. Do not apply [Defer] to this handler and avoid calling ctx.DeferResponseAsync or ctx.RespondAsync before opening the modal.");
+            throw new InvalidOperationException("Cannot open a modal after the interaction has already been acknowledged. Put [NoDefer] on this handler (commands defer by default) and do not call ctx.DeferResponseAsync or ctx.RespondAsync before opening the modal.");
 
         OpenModalRequest modal = new()
         {
@@ -467,7 +529,35 @@ public sealed partial class InteractionContext
                 components = actionRows
             }
         };
-        return _rest.PostInteractionCallbackAsync(InteractionId, InteractionToken, modal, ct);
+        return OpenModalCoreAsync(modal, ct);
+    }
+
+    /// <summary>Posts the first response (type 4 or 7); if that fails, the interaction is still unanswered, so another answer can be sent. Once it is on its way the caller's token no longer stops it (see <see cref="PostCallbackAsync"/>).</summary>
+    private async Task PostResponseAsync(InteractionResponse resp, CancellationToken ct)
+    {
+        try
+        {
+            await PostCallbackAsync(resp, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _responded, 0);
+            throw;
+        }
+    }
+
+    /// <summary>Posts the modal; if that fails, the interaction is still unanswered, so another answer can be sent. Once it is on its way the caller's token no longer stops it.</summary>
+    private async Task OpenModalCoreAsync(OpenModalRequest modal, CancellationToken ct)
+    {
+        try
+        {
+            await PostCallbackAsync(modal, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _responded, 0);
+            throw;
+        }
     }
 
     /// <summary>
@@ -787,22 +877,83 @@ public sealed partial class InteractionContext
         if (files is not null && files.Count > 0)
         {
             return _rest.PostMultipartAsync<Entities.DiscordMessage>(
-                $"/webhooks/{ApplicationId}/{InteractionToken}", request, files, ct);
+                $"/webhooks/{RestRoute.CheckId(ApplicationId)}/{RestRoute.CheckToken(InteractionToken)}", request, files, ct);
         }
         return _rest.PostWebhookFollowupAsync(ApplicationId, InteractionToken, request, ct);
     }
 
-    private Task<Entities.DiscordMessage?> EditFollowupCoreAsync(string messageId,
+    private async Task<Entities.DiscordMessage?> EditFollowupCoreAsync(string messageId,
         WebhookMessageRequest request, List<(string, ReadOnlyMemory<byte>)>? files, CancellationToken ct)
     {
-        if (files is not null && files.Count > 0)
-        {
-            return _rest.PatchMultipartAsync<Entities.DiscordMessage>(
-                $"/webhooks/{ApplicationId}/{InteractionToken}/messages/{messageId}", request, files, ct)!;
-        }
-        return _rest.PatchWebhookMessageAsync<Entities.DiscordMessage>(
-            ApplicationId, InteractionToken, messageId, request, ct);
+        Entities.DiscordMessage? message = files is not null && files.Count > 0
+            ? await _rest.PatchMultipartAsync<Entities.DiscordMessage>(
+                $"/webhooks/{RestRoute.CheckId(ApplicationId)}/{RestRoute.CheckToken(InteractionToken)}/messages/{RestRoute.CheckMessageId(messageId)}", request, files, ct).ConfigureAwait(false)
+            : await _rest.PatchWebhookMessageAsync<Entities.DiscordMessage>(
+                ApplicationId, InteractionToken, messageId, request, ct).ConfigureAwait(false);
+        // The original response now holds this answer, so a later answer is a new followup instead of replacing it
+        if (messageId == OriginalMessage) Interlocked.Exchange(ref _originalAnswered, 1);
+        return message;
     }
+
+    /// <summary>
+    /// Sends an answer once the interaction was acknowledged. The first answer after a deferral (type 5) takes the
+    /// place of the "thinking" message: an edit of it (PATCH @original), which keeps its visibility; or, when the answer
+    /// is private (ephemeral) and the deferral was public, the "thinking" message is deleted and the answer is sent as a
+    /// private followup, since Discord can't make an existing message private. Every other answer is a new followup.
+    /// </summary>
+    private Task AnswerAfterAcknowledgeAsync(WebhookMessageRequest request,
+        List<(string, ReadOnlyMemory<byte>)>? files, CancellationToken ct)
+    {
+        if (_deferred && Interlocked.CompareExchange(ref _originalAnswered, 1, 0) == 0)
+            return ReplaceThinkingAsync(request, files, ct);
+        return SendFollowupAsync(request, files, ct);
+    }
+
+    /// <summary>
+    /// Puts the first answer in place of the "thinking" message. If that fails, the "thinking" message is still there,
+    /// so the next answer tries again. The private case only counts as done once the deletion went through.
+    /// </summary>
+    private async Task ReplaceThinkingAsync(WebhookMessageRequest request,
+        List<(string, ReadOnlyMemory<byte>)>? files, CancellationToken ct)
+    {
+        bool privateAnswer = request.flags is { } flags && (flags & EphemeralFlag) != 0;
+        if (privateAnswer && !_deferredEphemeral)
+        {
+            try
+            {
+                await _rest.DeleteWebhookMessageAsync(ApplicationId, InteractionToken, OriginalMessage, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _originalAnswered, 0);
+                throw;
+            }
+            await SendFollowupAsync(request, files, ct).ConfigureAwait(false);
+            return;
+        }
+
+        // An edit can't change whether a message is private: that stays as the deferral made it
+        int? kept = request.flags is { } set ? set & ~EphemeralFlag : null;
+        request.flags = kept is 0 ? null : kept;
+        try
+        {
+            await PatchOriginalAsync(request, files, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _originalAnswered, 0);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Edits the original response (PATCH @original) when the edited message itself isn't needed: without files, the
+    /// reply isn't read at all.
+    /// </summary>
+    private Task PatchOriginalAsync(WebhookMessageRequest request, List<(string, ReadOnlyMemory<byte>)>? files, CancellationToken ct)
+        => files is not null && files.Count > 0
+            ? EditFollowupCoreAsync(OriginalMessage, request, files, ct)
+            : _rest.PatchWebhookOriginalAsync(ApplicationId, InteractionToken, request, ct);
 
     private async Task AutoDeferAndRespondAsync(WebhookMessageRequest request,
         List<(string, ReadOnlyMemory<byte>)> files, int? flags, CancellationToken ct)
@@ -812,16 +963,18 @@ public sealed partial class InteractionContext
 
         try
         {
-            await _rest.PostInteractionCallbackAsync(InteractionId, InteractionToken, deferResp, ct);
-            _deferred = true;
+            await PostCallbackAsync(deferResp, ct).ConfigureAwait(false);
         }
         catch
         {
             Interlocked.Exchange(ref _responded, 0);
             throw;
         }
+        // Recorded like any deferral, visibility first, so later answers follow it
+        _deferredEphemeral = flags is { } set && (set & EphemeralFlag) != 0;
+        _deferred = true;
 
-        await SendFollowupAsync(request, files, ct);
+        await AnswerAfterAcknowledgeAsync(request, files, ct).ConfigureAwait(false);
     }
 
     private async Task AutoDeferAndUpdateAsync(WebhookMessageRequest request,
@@ -831,7 +984,7 @@ public sealed partial class InteractionContext
 
         try
         {
-            await _rest.PostInteractionCallbackAsync(InteractionId, InteractionToken, deferResp, ct);
+            await PostCallbackAsync(deferResp, ct).ConfigureAwait(false);
             _deferredUpdate = true;
         }
         catch
@@ -840,7 +993,7 @@ public sealed partial class InteractionContext
             throw;
         }
 
-        await EditFollowupCoreAsync("@original", request, files, ct);
+        await EditFollowupCoreAsync(OriginalMessage, request, files, ct).ConfigureAwait(false);
     }
 
     private Dictionary<string, InteractionOption> GetOptionsCache()

@@ -23,9 +23,13 @@ internal static class LoadBalancer
 
     /// <summary>
     /// Suggests at most one move per overloaded worker. A worker a shard was moved off within
-    /// <paramref name="cooldown"/> is left alone, so one busy worker isn't emptied in a few seconds.
+    /// <paramref name="cooldown"/> is left alone, so one busy worker isn't emptied in a few seconds, and a shard moved
+    /// within <paramref name="cooldown"/> (<paramref name="movedWithin"/> says which) isn't moved again, so a slow shard
+    /// doesn't bounce between workers it makes busy in turn.
+    /// No target is given more shards than its free room (the even-share cap and the worker's own limit, <see cref="PeerNode.MaxShards"/>) in one pass.
     /// </summary>
-    public static List<ShardMigrationRequest> FindMoves(IReadOnlyCollection<PeerNode> workers, int totalShards, TimeSpan cooldown)
+    public static List<ShardMigrationRequest> FindMoves(IReadOnlyCollection<PeerNode> workers, int totalShards, TimeSpan cooldown,
+        Func<int, TimeSpan, bool>? movedWithin = null)
     {
         List<ShardMigrationRequest> moves = [];
         if (workers.Count < 2) return moves;
@@ -41,29 +45,39 @@ internal static class LoadBalancer
             && (l.Worker.SinceMovedAway is not { } since || since >= cooldown)).ToList();
         if (overloaded.Count == 0) return moves;
 
+        // Each target's free slots: the cap and the worker's own limit, less the shards it has now. Every planned
+        // move takes one, so a target is never given more than it can run.
         var targets = load
             .Where(l => !overloaded.Contains(l))
             .Where(l => l.Metrics is not null && l.Metrics.CpuUsage < TargetCpuThreshold)
-            .Where(l => l.Shards.Length < cap && (l.Worker.MaxShards is not { } max || l.Shards.Length < max))
-            .OrderBy(l => l.Metrics!.CpuUsage)
+            .Select(l => (Load: l, Room: Math.Min(cap, l.Worker.MaxShards ?? int.MaxValue) - l.Shards.Length))
+            .Where(t => t.Room > 0)
+            .OrderBy(t => t.Load.Metrics!.CpuUsage)
             .ToList();
         if (targets.Count == 0) return moves;
 
         int targetIndex = 0;
         foreach (var source in overloaded)
         {
-            // The assigned shard with the worst measured latency; -1 means not measured yet
+            int[] movable = source.Shards.Where(s => movedWithin is null || !movedWithin(s, cooldown)).ToArray();
+            if (movable.Length == 0) continue;
+
+            // The movable assigned shard with the worst measured latency; -1 means not measured yet
             int shardId = source.Metrics!.Shards
-                .Where(s => s.GatewayLatency >= 0 && source.Shards.Contains(s.Id))
+                .Where(s => s.GatewayLatency >= 0 && movable.Contains(s.Id))
                 .OrderByDescending(s => s.GatewayLatency)
                 .Select(s => (int?)s.Id)
-                .FirstOrDefault() ?? source.Shards[0];
+                .FirstOrDefault() ?? movable[0];
 
-            var target = targets[targetIndex++ % targets.Count];
+            if (targets.Count == 0) break; // every target is full; the rest follow on the next pass
+            int at = targetIndex++ % targets.Count;
+            var target = targets[at];
+            if (target.Room == 1) targets.RemoveAt(at);
+            else targets[at] = (target.Load, target.Room - 1);
             moves.Add(new ShardMigrationRequest(
                 ShardId: shardId,
                 FromNode: source.Worker.ProcessId,
-                ToNode: target.Worker.ProcessId,
+                ToNode: target.Load.Worker.ProcessId,
                 Reason: $"Load balancing: {source.Worker.ProcessId} at {source.Metrics.CpuUsage:P0} CPU",
                 Timestamp: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
         }

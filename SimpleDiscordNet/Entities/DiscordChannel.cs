@@ -95,6 +95,15 @@ public sealed class DiscordChannel
     /// <summary>Returns true if this channel is in a category (has Parent_Id)</summary>
     public bool HasParent => Parent_Id.HasValue;
 
+    /// <summary>The bot that produced this channel, or null for one the app built itself.</summary>
+    internal Context.DiscordContextOperations? Origin;
+
+    /// <summary>
+    /// The operations the helpers below use: the bot that produced this channel (or its guild), and only for a channel
+    /// the app built itself, DiscordContext.Operations.
+    /// </summary>
+    private Context.IDiscordContextOperations Operations => Origin ?? Guild?.Origin ?? Context.DiscordContext.Operations;
+
     /// <summary>Gets the permission overwrite for a specific role or member ID, or null if not found</summary>
     public ChannelPermissionOverwrite? GetOverwrite(ulong id)
         => Permission_Overwrites?.FirstOrDefault(o => o.Id == id);
@@ -112,14 +121,14 @@ public sealed class DiscordChannel
     /// Example: await channel.SendMessageAsync("Hello!");
     /// </summary>
     public Task<DiscordMessage?> SendMessageAsync(string content, EmbedBuilder? embed = null, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.SendMessageAsync(Id.ToString(CultureInfo.InvariantCulture), content, embed, ct);
+        => Operations.SendMessageAsync(Id.ToString(CultureInfo.InvariantCulture), content, embed, ct);
 
     /// <summary>
     /// Sends a message to this channel using a MessageBuilder.
     /// Example: await channel.SendMessageAsync(new MessageBuilder().WithContent("Hello").WithEmbed(embed));
     /// </summary>
     public Task<DiscordMessage?> SendMessageAsync(MessageBuilder builder, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.SendMessageAsync(Id.ToString(CultureInfo.InvariantCulture), builder, ct);
+        => Operations.SendMessageAsync(Id.ToString(CultureInfo.InvariantCulture), builder, ct);
 
     /// <summary>
     /// Creates a thread in this channel without a starting message.
@@ -129,7 +138,7 @@ public sealed class DiscordChannel
     /// <param name="isPrivate">True for a private thread that's invite-only</param>
     /// <param name="autoArchiveMinutes">Minutes of inactivity before archiving: 60, 1440, 4320 or 10080</param>
     public Task<DiscordChannel?> CreateThreadAsync(string name, bool isPrivate = false, int? autoArchiveMinutes = null, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.CreateThreadAsync(Id, name, isPrivate, autoArchiveMinutes, ct);
+        => Operations.CreateThreadAsync(Id, name, isPrivate, autoArchiveMinutes, ct);
 
     /// <summary>
     /// Creates a post in this forum or media channel. The returned message's ChannelId is the new post's thread.
@@ -139,7 +148,7 @@ public sealed class DiscordChannel
     /// <param name="message">The post's first message</param>
     /// <param name="autoArchiveMinutes">Minutes of inactivity before archiving: 60, 1440, 4320 or 10080</param>
     public Task<DiscordMessage?> CreateForumPostAsync(string title, MessageBuilder message, int? autoArchiveMinutes = null, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.CreateForumPostAsync(Id, title, message, autoArchiveMinutes, ct);
+        => Operations.CreateForumPostAsync(Id, title, message, autoArchiveMinutes, ct);
 
     /// <summary>
     /// Gets this channel's archived threads.
@@ -147,7 +156,7 @@ public sealed class DiscordChannel
     /// </summary>
     /// <param name="isPrivate">True for private threads, which requires the Manage Threads permission</param>
     public Task<IEnumerable<DiscordChannel>> GetArchivedThreadsAsync(bool isPrivate = false, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.GetArchivedThreadsAsync(Id, isPrivate, ct);
+        => Operations.GetArchivedThreadsAsync(Id, isPrivate, ct);
 
     /// <summary>
     /// Sends a reply to a message in this channel.
@@ -165,7 +174,7 @@ public sealed class DiscordChannel
     /// Example: await channel.DeleteAsync();
     /// </summary>
     public Task DeleteAsync(CancellationToken ct = default)
-        => Context.DiscordContext.Operations.DeleteChannelAsync(Id, ct);
+        => Operations.DeleteChannelAsync(Id, ct);
 
     /// <summary>
     /// Moves this channel to a different category or changes its position.
@@ -173,49 +182,49 @@ public sealed class DiscordChannel
     /// Example: await channel.MoveAsync(position: 5);
     /// </summary>
     public Task<DiscordChannel?> MoveAsync(string? parentId = null, int? position = null, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.ModifyChannelAsync(Id, name: null, parentId: parentId, position: position, ct: ct);
+        => Operations.ModifyChannelAsync(Id, name: null, parentId: parentId, position: position, ct: ct);
 
     /// <summary>
     /// Sets the channel topic (text channels only).
     /// Example: await channel.SetTopicAsync("Welcome to the channel!");
     /// </summary>
     public Task<DiscordChannel?> SetTopicAsync(string topic, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.ModifyChannelAsync(Id, topic: topic, ct: ct);
+        => Operations.ModifyChannelAsync(Id, topic: topic, ct: ct);
 
     /// <summary>
     /// Sets the channel name.
     /// Example: await channel.SetNameAsync("new-channel-name");
     /// </summary>
     public Task<DiscordChannel?> SetNameAsync(string name, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.ModifyChannelAsync(Id, name: name, ct: ct);
+        => Operations.ModifyChannelAsync(Id, name: name, ct: ct);
 
     /// <summary>
     /// Sets the NSFW flag for this channel.
     /// Example: await channel.SetNsfwAsync(true);
     /// </summary>
     public Task<DiscordChannel?> SetNsfwAsync(bool nsfw, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.ModifyChannelAsync(Id, nsfw: nsfw, ct: ct);
+        => Operations.ModifyChannelAsync(Id, nsfw: nsfw, ct: ct);
 
     /// <summary>
     /// Sets the bitrate for voice channels (in bits per second, min 8000).
     /// Example: await voiceChannel.SetBitrateAsync(96000);
     /// </summary>
     public Task<DiscordChannel?> SetBitrateAsync(int bitrate, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.ModifyChannelAsync(Id, bitrate: bitrate, ct: ct);
+        => Operations.ModifyChannelAsync(Id, bitrate: bitrate, ct: ct);
 
     /// <summary>
     /// Sets the user limit for voice channels (0 = unlimited).
     /// Example: await voiceChannel.SetUserLimitAsync(10);
     /// </summary>
     public Task<DiscordChannel?> SetUserLimitAsync(int userLimit, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.ModifyChannelAsync(Id, userLimit: userLimit, ct: ct);
+        => Operations.ModifyChannelAsync(Id, userLimit: userLimit, ct: ct);
 
     /// <summary>
     /// Sets the slowmode rate limit (seconds between messages, 0-21600).
     /// Example: await channel.SetSlowmodeAsync(5); // 5 seconds between messages
     /// </summary>
     public Task<DiscordChannel?> SetSlowmodeAsync(int rateLimitPerUser, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.ModifyChannelAsync(Id, rateLimitPerUser: rateLimitPerUser, ct: ct);
+        => Operations.ModifyChannelAsync(Id, rateLimitPerUser: rateLimitPerUser, ct: ct);
 
     /// <summary>
     /// Modifies channel permissions for a specific role or member.
@@ -233,7 +242,7 @@ public sealed class DiscordChannel
         ulong allowBits = allow.HasValue ? (ulong)allow.Value : (current?.Allow ?? 0);
         ulong denyBits = deny.HasValue ? (ulong)deny.Value : (current?.Deny ?? 0);
 
-        await Context.DiscordContext.Operations.SetChannelPermissionAsync(
+        await Operations.SetChannelPermissionAsync(
             Id.ToString(CultureInfo.InvariantCulture),
             targetId.ToString(CultureInfo.InvariantCulture),
             isRole ? 0 : 1,
@@ -256,7 +265,7 @@ public sealed class DiscordChannel
         ulong allowBits = (current?.Allow ?? 0) | (ulong)permission;
         ulong denyBits = (current?.Deny ?? 0) & ~(ulong)permission; // Remove from deny if present
 
-        await Context.DiscordContext.Operations.SetChannelPermissionAsync(
+        await Operations.SetChannelPermissionAsync(
             Id.ToString(CultureInfo.InvariantCulture),
             targetId.ToString(CultureInfo.InvariantCulture),
             isRole ? 0 : 1,
@@ -281,7 +290,7 @@ public sealed class DiscordChannel
         ulong allowBits = current.Allow & ~(ulong)permission;
         ulong denyBits = current.Deny & ~(ulong)permission;
 
-        await Context.DiscordContext.Operations.SetChannelPermissionAsync(
+        await Operations.SetChannelPermissionAsync(
             Id.ToString(CultureInfo.InvariantCulture),
             targetId.ToString(CultureInfo.InvariantCulture),
             isRole ? 0 : 1,
@@ -304,7 +313,7 @@ public sealed class DiscordChannel
         ulong allowBits = (current?.Allow ?? 0) & ~(ulong)permission; // Remove from allow if present
         ulong denyBits = (current?.Deny ?? 0) | (ulong)permission;
 
-        await Context.DiscordContext.Operations.SetChannelPermissionAsync(
+        await Operations.SetChannelPermissionAsync(
             Id.ToString(CultureInfo.InvariantCulture),
             targetId.ToString(CultureInfo.InvariantCulture),
             isRole ? 0 : 1,
@@ -320,7 +329,7 @@ public sealed class DiscordChannel
     /// </summary>
     /// <param name="targetId">Role ID or User ID</param>
     public Task DeletePermissionOverwriteAsync(ulong targetId, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.DeleteChannelPermissionAsync(Id.ToString(CultureInfo.InvariantCulture), targetId.ToString(CultureInfo.InvariantCulture), ct);
+        => Operations.DeleteChannelPermissionAsync(Id.ToString(CultureInfo.InvariantCulture), targetId.ToString(CultureInfo.InvariantCulture), ct);
 
     /// <summary>
     /// Gets recent messages from this channel (up to 100).
@@ -330,7 +339,7 @@ public sealed class DiscordChannel
     /// <param name="before">Get messages before this message ID (optional)</param>
     /// <param name="after">Get messages after this message ID (optional)</param>
     public Task<IEnumerable<DiscordMessage>> GetMessagesAsync(int limit, string? before = null, string? after = null, CancellationToken ct = default)
-        => Context.DiscordContext.Operations.GetMessagesAsync(Id.ToString(CultureInfo.InvariantCulture), limit, before, after, ct);
+        => Operations.GetMessagesAsync(Id.ToString(CultureInfo.InvariantCulture), limit, before, after, ct);
 
     /// <summary>
     /// Bulk deletes the most recent messages in this channel (2-100). Messages older than 2 weeks
@@ -349,7 +358,7 @@ public sealed class DiscordChannel
         if (messageIds.Length == 0)
             return new BulkDeleteResult();
 
-        return await Context.DiscordContext.Operations.BulkDeleteMessagesAsync(Id.ToString(CultureInfo.InvariantCulture), messageIds, ct);
+        return await Operations.BulkDeleteMessagesAsync(Id.ToString(CultureInfo.InvariantCulture), messageIds, ct);
     }
 }
 

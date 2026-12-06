@@ -10,6 +10,7 @@ internal sealed class ChannelPinsResponse
 
 internal sealed class ChannelPinEntry
 {
-    public required string pinned_at { get; set; }
-    public required DiscordMessage message { get; set; }
+    // Nullable, as the REST code reads them: a reply may hold null or leave them out
+    public string? pinned_at { get; set; }
+    public DiscordMessage? message { get; set; }
 }

@@ -37,8 +37,10 @@ public static class DiscordContext
     private static readonly DiscordRole[] s_emptyRoles = [];
 
     /// <summary>
-    /// Safe bot operations for messaging and read-only access.
-    /// Does not expose lifecycle or configuration methods.
+    /// The registered bot's operations: messaging, reading, and the moderation and channel changes the entity helpers
+    /// make (ban, kick, bulk ban, delete, bulk delete, roles, permissions). No lifecycle or configuration methods.
+    /// The registered bot is the running one started last (when it stops, the one started before it that still runs);
+    /// entities a bot produced act through their own bot, not this.
     /// </summary>
     public static IDiscordContextOperations Operations => s_operations ?? throw new InvalidOperationException("DiscordContext has not been initialized. Ensure DiscordBot has been started.");
 
@@ -166,9 +168,36 @@ public static class DiscordContext
     public static DiscordRole? GetRole(ulong roleId)
         => s_cache is { } cache && cache.TryGetRole(roleId, out DiscordRole role) ? role : null;
 
+    // Every bot that registered and hasn't stopped, in the order they registered; the last one is the one the static
+    // members read. Each keeps its own bot user, so falling back to an earlier bot restores that bot's.
+    private static readonly List<Registration> s_registered = [];
+    private static readonly object s_gate = new();
+
+    private sealed class Registration(IDiscordBot bot, DiscordUser? botUser, EntityCache cache)
+    {
+        public IDiscordBot Bot { get; } = bot;
+        public DiscordUser? BotUser { get; set; } = botUser;
+        public EntityCache Cache { get; } = cache;
+    }
+
+    /// <summary>
+    /// Makes a bot the one the static members read (a bot registered before stays registered, as the one to go back
+    /// to). Entities a bot produces act through that bot whatever is registered here; this is the fallback for
+    /// entities the app builds itself.
+    /// </summary>
     internal static void SetProvider(IDiscordBot bot, DiscordUser? botUser, EntityCache cache)
     {
-        s_operations = new DiscordContextOperations(bot);
+        lock (s_gate)
+        {
+            s_registered.RemoveAll(r => ReferenceEquals(r.Bot, bot));
+            s_registered.Add(new Registration(bot, botUser, cache));
+            SetProviderLocked(bot, botUser, cache);
+        }
+    }
+
+    private static void SetProviderLocked(IDiscordBot bot, DiscordUser? botUser, EntityCache cache)
+    {
+        s_operations = (bot as DiscordBot)?.ContextOperations ?? new DiscordContextOperations(bot, cache);
         s_botUser = botUser;
         s_cache = cache;
         s_guildsProvider = cache.SnapshotGuilds;
@@ -185,7 +214,49 @@ public static class DiscordContext
         s_liveMembersForGuildProvider = cache.GetLiveMembers;
     }
 
-    internal static void ClearProvider()
+    /// <summary>
+    /// Records <paramref name="bot"/>'s new user; BotUser changes when that bot is the one the static members read.
+    /// An unregistered bot's update changes nothing.
+    /// </summary>
+    internal static void UpdateBotUser(IDiscordBot bot, DiscordUser botUser)
+    {
+        lock (s_gate)
+        {
+            Registration? registration = s_registered.Find(r => ReferenceEquals(r.Bot, bot));
+            if (registration is null) return;
+            registration.BotUser = botUser;
+            if (ReferenceEquals(s_registered[^1], registration)) s_botUser = botUser;
+        }
+    }
+
+    /// <summary>
+    /// Takes <paramref name="bot"/> out of the context. When it was the one the static members read, they go back to
+    /// the bot registered before it that is still running (with that bot's user and cache), or are cleared when there
+    /// is none. Returns true when the bot was the one they read.
+    /// </summary>
+    internal static bool ClearProvider(IDiscordBot bot)
+    {
+        lock (s_gate)
+        {
+            int index = s_registered.FindIndex(r => ReferenceEquals(r.Bot, bot));
+            if (index < 0) return false;
+            bool current = index == s_registered.Count - 1;
+            s_registered.RemoveAt(index);
+            if (!current) return false;
+            if (s_registered.Count > 0)
+            {
+                Registration previous = s_registered[^1];
+                SetProviderLocked(previous.Bot, previous.BotUser, previous.Cache);
+            }
+            else
+            {
+                ClearProviderLocked();
+            }
+            return true;
+        }
+    }
+
+    private static void ClearProviderLocked()
     {
         s_operations = null;
         s_botUser = null;

@@ -5,6 +5,7 @@ using SimpleDiscordNet.Gateway;
 using SimpleDiscordNet.Models;
 using SimpleDiscordNet.Models.Requests;
 using SimpleDiscordNet.Primitives;
+using SimpleDiscordNet.Rest;
 using SimpleDiscordNet.Sharding;
 using SimpleDiscordNet.Sharding.Models;
 
@@ -103,6 +104,9 @@ namespace SimpleDiscordNet.Serialization;
 [JsonSerializable(typeof(WorkerHeartbeat))]
 [JsonSerializable(typeof(HeartbeatReply))]
 [JsonSerializable(typeof(UnregisterRequest))]
+[JsonSerializable(typeof(IdentifyPermitRequest))]
+[JsonSerializable(typeof(IdentifyPermitReply))]
+[JsonSerializable(typeof(IdentifySentRequest))]
 [JsonSerializable(typeof(WorkerMetrics))]
 [JsonSerializable(typeof(ShardMetrics))]
 [JsonSerializable(typeof(HealthCheckResponse))]
@@ -132,10 +136,10 @@ namespace SimpleDiscordNet.Serialization;
 [JsonSerializable(typeof(AutocompleteResponseData))]
 [JsonSerializable(typeof(ChannelPermissionOverrideRequest))]
 [JsonSerializable(typeof(PruneMembersRequest))]
+[JsonSerializable(typeof(PruneResponse))]
 [JsonSerializable(typeof(WebhookRequest))]
 [JsonSerializable(typeof(CreateEmojiRequest))]
 [JsonSerializable(typeof(ModifyEmojiRequest))]
-[JsonSerializable(typeof(CreateStickerRequest))]
 [JsonSerializable(typeof(ModifyStickerRequest))]
 [JsonSerializable(typeof(CreateStageInstanceRequest))]
 [JsonSerializable(typeof(ModifyStageInstanceRequest))]
@@ -157,7 +161,6 @@ namespace SimpleDiscordNet.Serialization;
 [JsonSerializable(typeof(ThreadListResponse))]
 [JsonSerializable(typeof(PollVotersResponse))]
 [JsonSerializable(typeof(BulkBanRequest))]
-[JsonSerializable(typeof(ChannelPositionRequest[]))]
 [JsonSerializable(typeof(RolePositionRequest[]))]
 [JsonSerializable(typeof(BulkBanResult))]
 [JsonSerializable(typeof(SimpleDiscordNet.Sharding.GatewayBotResponse))]

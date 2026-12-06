@@ -6,15 +6,16 @@ namespace SimpleDiscordNet.Gateway;
 
 internal sealed partial class GatewayClient
 {
-    private const int MaxMissedHeartbeatAcks = 2;
-
     private void StartHeartbeat()
     {
         lock (_heartbeatLock)
         {
             StopHeartbeatLocked();
+            // A stop (DisconnectAsync, Dispose, a close code that ends the connection) clears this before it stops the
+            // heartbeat under this lock, so a HELLO handled while it stops can't start a heartbeat nothing would stop
+            if (!_autoReconnect) return;
             _ctsHeartbeat = new CancellationTokenSource();
-            _ = HeartbeatLoopAsync(_ctsHeartbeat.Token);
+            _ = HeartbeatLoopAsync(_ws, _ctsHeartbeat.Token);
         }
     }
 
@@ -34,25 +35,45 @@ internal sealed partial class GatewayClient
         _ctsHeartbeat = null;
     }
 
-    private async Task HeartbeatLoopAsync(CancellationToken ct)
+    /// <summary>The part of the heartbeat interval (0 to 1) the first beat of a connection waits. Random, so reconnecting clients
+    /// don't all beat together; a test sets it to a fixed value so the connection's own beat can't land inside the test.</summary>
+    internal Func<double> FirstHeartbeatFraction { get; set; } = static () => Random.Shared.NextDouble();
+
+    /// <summary>
+    /// Beats every interval on the socket whose HELLO started it, and aborts that socket as dead (the receive loop then
+    /// reconnects and resumes) in two cases. No ack came between this loop's last heartbeat and the next one: Discord
+    /// says such a connection has failed and must be closed at once. Or the heartbeat couldn't take the write lock for a
+    /// whole interval: a send holding it is stuck on a peer that stopped reading, and only aborting the socket ends it.
+    /// The watchdog never waits on the lock without a limit, so a stuck send can't stop it.
+    /// </summary>
+    private async Task HeartbeatLoopAsync(WebSocket socket, CancellationToken ct)
     {
         try
         {
             // Discord asks for a random first delay, so reconnecting clients don't all beat together
-            await Task.Delay((int)(_heartbeatIntervalMs * Random.Shared.NextDouble()), ct).ConfigureAwait(false);
+            await Task.Delay((int)(_heartbeatIntervalMs * FirstHeartbeatFraction()), ct).ConfigureAwait(false);
 
+            TimeSpan lockWait = TimeSpan.FromMilliseconds(_heartbeatIntervalMs);
+            long? acksAtLastBeat = null; // acks counted when this loop last beat; null before its first beat
             while (!ct.IsCancellationRequested)
             {
                 try
                 {
-                    if (_awaitingHeartbeatAck && Interlocked.Increment(ref _missedHeartbeatAcks) >= MaxMissedHeartbeatAcks)
+                    long acks = Interlocked.Read(ref _heartbeatAcks);
+                    // Acks are counted rather than flagged, so an extra heartbeat Discord asked for (op 1) just before
+                    // this beat, not answered yet, doesn't make a live connection look dead
+                    if (acksAtLastBeat == acks)
                     {
-                        // The connection is dead. Aborting fails the pending receive, and the receive loop reconnects.
-                        _ws.Abort();
+                        AbortDeadSocket(socket);
                         return;
                     }
 
-                    await SendHeartbeatAsync(ct).ConfigureAwait(false);
+                    if (!await SendHeartbeatAsync(lockWait, ct).ConfigureAwait(false))
+                    {
+                        AbortDeadSocket(socket);
+                        return;
+                    }
+                    acksAtLastBeat = acks;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -60,7 +81,7 @@ internal sealed partial class GatewayClient
                 }
                 catch (Exception ex)
                 {
-                    Error?.Invoke(this, ex);
+                    RaiseError(ex);
                 }
 
                 await Task.Delay(_heartbeatIntervalMs, ct).ConfigureAwait(false);
@@ -72,7 +93,17 @@ internal sealed partial class GatewayClient
         }
     }
 
-    private async Task SendHeartbeatAsync(CancellationToken ct)
+    // Aborting fails the pending receive (and a send stuck in progress), and the receive loop reconnects
+    private static void AbortDeadSocket(WebSocket socket)
+    {
+        try { socket.Abort(); } catch { /* Abort can throw on a disposed socket, safe to ignore */ }
+    }
+
+    /// <summary>
+    /// Sends one heartbeat. Returns false, sending nothing, when the write lock wasn't free within
+    /// <paramref name="lockWait"/>; true otherwise (also when the socket was no longer open, so nothing went out).
+    /// </summary>
+    internal async Task<bool> SendHeartbeatAsync(TimeSpan lockWait, CancellationToken ct)
     {
         long seq = Interlocked.Read(ref _seq);
         Heartbeat hb = new() { d = seq > 0 ? seq : null };
@@ -82,17 +113,19 @@ internal sealed partial class GatewayClient
             JsonSerializer.Serialize(writer, hb, json);
         }
         LogGatewaySend(1, buffer.WrittenSpan);
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        CancellationToken stopping = StopToken;
+        if (!await _writeLock.WaitAsync(lockWait, ct).ConfigureAwait(false)) return false;
         try
         {
-            ClientWebSocket ws = _ws;
-            if (ws.State != WebSocketState.Open) return;
+            WebSocket ws = _ws;
+            if (ws.State != WebSocketState.Open) return true;
 
             // Recorded first: the ack can be handled by the receive loop before SendAsync returns here
             RecordHeartbeatSent();
-            _awaitingHeartbeatAck = true;
-            await ws.SendAsync(buffer.WrittenMemory, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+            // Stopping the heartbeat mustn't abort a send in progress (a clean close may follow): only the connection stopping does
+            await ws.SendAsync(buffer.WrittenMemory, WebSocketMessageType.Text, true, stopping).ConfigureAwait(false);
         }
         finally { _writeLock.Release(); }
+        return true;
     }
 }

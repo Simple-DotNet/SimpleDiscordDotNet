@@ -1,20 +1,77 @@
 using System.Globalization;
+using SimpleDiscordNet.Core;
 using SimpleDiscordNet.Entities;
 using SimpleDiscordNet.Primitives;
 
 namespace SimpleDiscordNet.Context;
 
 /// <summary>
-/// Safe wrapper around IDiscordBot that only exposes messaging and read-only operations.
-/// Used by DiscordContext to prevent unsafe operations like starting/stopping the bot.
+/// A bot's operations for entity helpers and DiscordContext: messaging, reading, and the moderation and channel
+/// changes the helpers make (see <see cref="IDiscordContextOperations"/>); no lifecycle or configuration methods.
+/// Each bot has one. The entities a bot produces are bound to it (<see cref="Bind"/>), so their helpers act through
+/// that bot; DiscordContext.Operations is only the fallback for entities the app builds itself.
 /// </summary>
 internal sealed class DiscordContextOperations : IDiscordContextOperations
 {
     private readonly IDiscordBot _bot;
 
-    public DiscordContextOperations(IDiscordBot bot)
+    public DiscordContextOperations(IDiscordBot bot, EntityCache? cache = null)
     {
         _bot = bot;
+        Cache = cache;
+    }
+
+    /// <summary>The bot these operations act through.</summary>
+    internal IDiscordBot Bot => _bot;
+
+    /// <summary>The bot's cache, for an entity's cached lists (guild.Members, guild.Channels). Null when there is none.</summary>
+    internal EntityCache? Cache { get; }
+
+    /// <summary>The bot's own user, for IsCurrentBot.</summary>
+    internal DiscordUser? BotUser => (_bot as DiscordBot)?.BotUser;
+
+    /// <summary>
+    /// Binds the entities in a value the bot produced (a guild, channel, member, user or message, a list of them, or a
+    /// ban) to this bot, so their helpers act through it. Other values are left alone. Returns the value.
+    /// </summary>
+    internal T Bind<T>(T value)
+    {
+        BindAny(value);
+        return value;
+    }
+
+    private void BindAny(object? value)
+    {
+        switch (value)
+        {
+            case null:
+            case string:
+                return;
+            case DiscordGuild guild:
+                guild.Origin = this;
+                return;
+            case DiscordChannel channel:
+                channel.Origin = this;
+                return;
+            case DiscordMember member:
+                member.Origin = this;
+                BindAny(member.User);
+                return;
+            case DiscordUser user:
+                user.Origin = this;
+                return;
+            case DiscordMessage message:
+                // A message acts through its author's bot (a record compares every field, so it carries no binding itself)
+                BindAny(message.Author);
+                BindAny(message.Mentions);
+                return;
+            case DiscordBan ban:
+                BindAny(ban.user);
+                return;
+            case System.Collections.IEnumerable items:
+                foreach (object? item in items) BindAny(item);
+                return;
+        }
     }
 
     public Task<DiscordMessage?> SendMessageAsync(string channelId, string content, EmbedBuilder? embed = null, CancellationToken ct = default)

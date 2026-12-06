@@ -47,17 +47,20 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     void Start();
 
     /// <summary>
-    /// Stops the bot and disposes underlying resources.
+    /// Stops the bot and disposes underlying resources, the same as DisposeAsync: queued messages are sent and the
+    /// connections close cleanly first.
     /// </summary>
     Task StopAsync();
 
     /// <summary>
-    /// Synchronizes all registered slash commands to the specified guilds.
+    /// Sends these servers' own command lists now: in each, the attribute commands registered per server for it
+    /// (PerServer, [ServerList], ForServer), which may be none. Not needed in normal use.
     /// </summary>
     Task SyncSlashCommandsAsync(IEnumerable<string> guildIds, CancellationToken ct = default);
 
     /// <summary>
-    /// Synchronizes all registered slash commands globally.
+    /// Sends the bot's global command list now: only the commands registered globally (Global, [Global],
+    /// [UserInstallable]), never those limited to servers. Not needed in normal use.
     /// </summary>
     Task SyncGlobalCommandsAsync(CancellationToken ct = default);
 
@@ -164,51 +167,56 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
 
     // Convenience REST APIs - Retrieval
     /// <summary>
-    /// Retrieves a guild by its id.
+    /// Retrieves a guild by its id. A server this process doesn't run (another worker's, or another process's of a
+    /// <c>WithSharding(id, total)</c> setup) is always read from Discord and never kept in the cache, since no event of it
+    /// would refresh or remove a cached copy; the same goes for its channels and roles.
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve the guild from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve the guild from cache first (default: true), for a server this process runs. If false, always fetches from Discord API.</param>
     ValueTask<DiscordGuild?> GetGuildAsync(string guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
-    /// Retrieves a guild by its id.
+    /// Retrieves a guild by its id. A server this process doesn't run is always read from Discord and never kept in the
+    /// cache (see the string overload).
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve the guild from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve the guild from cache first (default: true), for a server this process runs. If false, always fetches from Discord API.</param>
     ValueTask<DiscordGuild?> GetGuildAsync(ulong guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
-    /// Retrieves all channels for a guild.
+    /// Retrieves all channels for a guild. The cache is used and refreshed only for a server this process runs (and has
+    /// cached); for any other server the channels are always read from Discord and never kept.
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve channels from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve channels from cache first (default: true), for a server this process runs. If false, always fetches from Discord API.</param>
     ValueTask<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(string guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
-    /// Retrieves all channels for a guild.
+    /// Retrieves all channels for a guild. Kept in the cache only for a server this process runs (see the string overload).
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve channels from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve channels from cache first (default: true), for a server this process runs. If false, always fetches from Discord API.</param>
     ValueTask<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(ulong guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
-    /// Retrieves all channels for a guild.
+    /// Retrieves all channels for a guild. Kept in the cache only for a server this process runs (see the string overload).
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve channels from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve channels from cache first (default: true), for a server this process runs. If false, always fetches from Discord API.</param>
     ValueTask<IEnumerable<DiscordChannel>> GetGuildChannelsAsync(DiscordGuild guild, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
-    /// Retrieves all roles for a guild.
+    /// Retrieves all roles for a guild. The cache is used and refreshed only for a server this process runs (and has
+    /// cached); for any other server the roles are always read from Discord and never kept.
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve roles from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve roles from cache first (default: true), for a server this process runs. If false, always fetches from Discord API.</param>
     ValueTask<IEnumerable<DiscordRole>> GetGuildRolesAsync(string guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
-    /// Retrieves all roles for a guild.
+    /// Retrieves all roles for a guild. Kept in the cache only for a server this process runs (see the string overload).
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve roles from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve roles from cache first (default: true), for a server this process runs. If false, always fetches from Discord API.</param>
     ValueTask<IEnumerable<DiscordRole>> GetGuildRolesAsync(ulong guildId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
-    /// Retrieves all roles for a guild.
+    /// Retrieves all roles for a guild. Kept in the cache only for a server this process runs (see the string overload).
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve roles from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve roles from cache first (default: true), for a server this process runs. If false, always fetches from Discord API.</param>
     ValueTask<IEnumerable<DiscordRole>> GetGuildRolesAsync(DiscordGuild guild, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
@@ -229,25 +237,25 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     /// <summary>
     /// Gets a user by their ID.
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve the user from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve the user from cache first (default: true). A cached user is refreshed only by what the bot sees (a message the user sends, a member event), so it can be out of date. If false, always fetches from Discord API.</param>
     ValueTask<DiscordUser?> GetUserAsync(string userId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Gets a user by their ID.
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve the user from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve the user from cache first (default: true). A cached user is refreshed only by what the bot sees (a message the user sends, a member event), so it can be out of date. If false, always fetches from Discord API.</param>
     ValueTask<DiscordUser?> GetUserAsync(ulong userId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Gets a guild member by guild ID and user ID.
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true). The member is cached only where this process gets that server's member events (the GuildMembers intent, a cached server, its shard run here); otherwise it is always read from Discord. If false, always fetches from Discord API.</param>
     ValueTask<DiscordMember?> GetGuildMemberAsync(string guildId, string userId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
     /// Gets a guild member by guild ID and user ID.
     /// </summary>
-    /// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true). If false, always fetches from Discord API.</param>
+    /// <param name="useCache">Whether to attempt to retrieve the member from cache first (default: true). The member is cached only where this process gets that server's member events (the GuildMembers intent, a cached server, its shard run here); otherwise it is always read from Discord. If false, always fetches from Discord API.</param>
     ValueTask<DiscordMember?> GetGuildMemberAsync(ulong guildId, ulong userId, CancellationToken ct = default, bool useCache = true);
 
     /// <summary>
@@ -406,12 +414,13 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     Task<DiscordAuditLog?> GetAuditLogAsync(ulong guildId, ulong? userId = null, int? actionType = null, ulong? before = null, ulong? after = null, int limit = 50, CancellationToken ct = default);
 
     /// <summary>
-    /// Modifies a guild's settings (name, verification level, AFK channel, etc.).
+    /// Modifies a guild's settings (name, verification level, AFK channel, etc.). The changed server is kept in the cache
+    /// only when this process runs its shard (see <see cref="GetGuildAsync(string, CancellationToken, bool)"/>).
     /// </summary>
     Task<DiscordGuild?> ModifyGuildAsync(string guildId, string? name = null, int? verificationLevel = null, int? defaultMessageNotifications = null, int? explicitContentFilter = null, string? afkChannelId = null, int? afkTimeout = null, string? ownerId = null, string? description = null, string? preferredLocale = null, CancellationToken ct = default);
 
     /// <summary>
-    /// Prunes inactive members from a guild. Returns number pruned or null on failure.
+    /// Prunes inactive members from a guild. Returns the number pruned, or null when Discord didn't count them; a refused call throws.
     /// </summary>
     Task<int?> PruneMembersAsync(string guildId, int days = 7, string[]? includeRoles = null, CancellationToken ct = default);
 
@@ -436,7 +445,7 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     Task<DiscordMessage?> SendDMAsync(ulong userId, string content, EmbedBuilder? embed = null, CancellationToken ct = default);
 
     /// <summary>
-    /// Modifies the bot's own username and/or avatar.
+    /// Modifies the bot's own username and/or avatar. The avatar is base64 (PNG, JPEG or GIF) or a data URI; a URL is refused.
     /// </summary>
     Task<DiscordUser?> ModifyCurrentUserAsync(string? username = null, string? avatarBase64 = null, CancellationToken ct = default);
 
@@ -511,7 +520,7 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     Task<IEnumerable<DiscordEmoji>> GetApplicationEmojisAsync(CancellationToken ct = default);
 
     /// <summary>
-    /// Creates an emoji owned by your application.
+    /// Creates an emoji owned by your application. The image is base64 (PNG, JPEG, GIF, WebP or AVIF) or a data URI; a URL is refused.
     /// </summary>
     Task<DiscordEmoji?> CreateApplicationEmojiAsync(string name, string imageBase64, CancellationToken ct = default);
 
@@ -551,14 +560,15 @@ public interface IDiscordBot : IAsyncDisposable, IDisposable
     Task<DiscordChannel?> ModifyChannelAsync(ulong channelId, string? name = null, int? type = null, ulong? parentId = null, int? position = null, string? topic = null, bool? nsfw = null, int? bitrate = null, int? userLimit = null, int? rateLimitPerUser = null, CancellationToken ct = default);
 
     /// <summary>
-    /// Moves several channels in one request. Discord allows only one category change per request.
+    /// Moves several channels in one request. Discord allows only one category change per request (ParentId
+    /// ChannelPosition.NoCategory takes a channel out of its category). The reason goes to the audit log.
     /// </summary>
-    Task ModifyChannelPositionsAsync(ulong guildId, IEnumerable<ChannelPosition> positions, CancellationToken ct = default);
+    Task ModifyChannelPositionsAsync(ulong guildId, IEnumerable<ChannelPosition> positions, CancellationToken ct = default, string? reason = null);
 
     /// <summary>
-    /// Moves several roles in one request and returns all of the guild's roles.
+    /// Moves several roles in one request and returns all of the guild's roles. The reason goes to the audit log.
     /// </summary>
-    Task<IReadOnlyList<DiscordRole>> ModifyRolePositionsAsync(ulong guildId, IEnumerable<RolePosition> positions, CancellationToken ct = default);
+    Task<IReadOnlyList<DiscordRole>> ModifyRolePositionsAsync(ulong guildId, IEnumerable<RolePosition> positions, CancellationToken ct = default, string? reason = null);
 
     /// <summary>
     /// Deletes a channel.

@@ -8,12 +8,18 @@ public class FairShareTests
 {
     private static readonly CancellationToken Ct = CancellationToken.None;
 
+    // The limiter reads the time from the clock, which moves only when a test moves it: a second's slots are refilled
+    // only then, however slow the machine. Its one-second timers are real, so the tests run what they do by hand
+    // (RunTimersForTests) after moving the clock, and never wait for a real second.
+
     [Fact]
     public async Task Waiting_calls_go_out_by_priority_and_servers_take_turns()
     {
-        using RateLimiter limiter = new();
+        ShardingTestClock clock = new();
+        using RateLimiter limiter = new(clock);
         limiter.SetGlobalLimitScale(0.04); // 2 a second
         List<RestTicket> granted = [];
+        int GrantedCount() { lock (granted) return granted.Count; }
         limiter.Granted = t => { lock (granted) granted.Add(t); };
 
         // Use up this second's 2 slots, so every call below waits
@@ -26,6 +32,18 @@ public class FairShareTests
             new(20, RestPriority.Normal), new(30, RestPriority.Low), new(40, RestPriority.High),
         ];
         Task[] calls = order.Select((t, i) => limiter.AcquireAsync(HttpMethod.Get, $"/guilds/{t.GuildId}/x{i}", t, Ct).AsTask()).ToArray();
+        await Cluster.WaitUntilAsync(() => limiter.GlobalWaiting == order.Length, TimeSpan.FromSeconds(10), () => $"{limiter.GlobalWaiting} waiting");
+        Assert.Equal(0, GrantedCount()); // the clock hasn't moved, so this second's slots are still used up
+
+        // Three seconds, two slots each
+        for (int second = 1; second <= 3; second++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            limiter.RunTimersForTests(); // the one-second timers are run by hand, not waited for
+            int expected = second * 2;
+            await Cluster.WaitUntilAsync(() => GrantedCount() >= expected, TimeSpan.FromSeconds(10), () => $"{GrantedCount()} granted after second {second}");
+            Assert.Equal(expected, GrantedCount()); // no more than the second's slots
+        }
         await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(10), Ct);
 
         Assert.Equal(new ulong[] { 40, 10, 20, 10, 10, 30 }, granted.Select(t => t.GuildId));
@@ -34,7 +52,8 @@ public class FairShareTests
     [Fact]
     public async Task A_cancelled_wait_ends_at_once_and_gives_up_its_slot()
     {
-        using RateLimiter limiter = new();
+        ShardingTestClock clock = new();
+        using RateLimiter limiter = new(clock);
         limiter.SetGlobalLimitScale(0.02); // 1 a second
         using (await limiter.AcquireAsync(HttpMethod.Get, "/guilds/1", new RestTicket(1, RestPriority.Normal), Ct)) { }
 
@@ -42,21 +61,28 @@ public class FairShareTests
         Task waiting = limiter.AcquireAsync(HttpMethod.Get, "/guilds/2", new RestTicket(2, RestPriority.Normal), cancel.Token).AsTask();
         await cancel.CancelAsync();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(0, limiter.GlobalWaiting); // out of the queue at once, not when a slot is next handed out
 
-        // The cancelled call doesn't use the next slot: a new call gets it
-        await limiter.AcquireAsync(HttpMethod.Get, "/guilds/3", new RestTicket(3, RestPriority.Normal), Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+        // The cancelled call doesn't use the next second's only slot: a new call gets it, with no further second
+        Task next = limiter.AcquireAsync(HttpMethod.Get, "/guilds/3", new RestTicket(3, RestPriority.Normal), Ct).AsTask();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        limiter.RunTimersForTests(); // the one-second timers are run by hand, not waited for
+        await next.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(0, limiter.GlobalWaiting);
     }
 }
 
-public class TrafficRuleTests
+public sealed class TrafficRuleTests : IDisposable
 {
     private readonly RateLimiter _limiter = new();
     private readonly TrafficControl _traffic;
     private ITrafficPolicy Policy => _traffic;
 
-    public TrafficRuleTests() => _traffic = new TrafficControl(_limiter, route => route.StartsWith("/guilds/7") ? 7UL : 0UL, null);
+    // Server 7 owns channel 5 too, so a server rule and a channel rule can both apply to one call
+    public TrafficRuleTests() => _traffic = new TrafficControl(_limiter, route => route.StartsWith("/guilds/7") || route.StartsWith("/channels/5/") ? 7UL : 0UL, null);
+
+    public void Dispose() => _limiter.Dispose();
 
     [Fact]
     public async Task Calls_are_Normal_by_default_command_replies_High_and_a_scope_sets_its_own()
@@ -75,7 +101,13 @@ public class TrafficRuleTests
         _traffic.SetChannelRule(5, new TrafficRule { Priority = RestPriority.High });
 
         Assert.Equal(RestPriority.Low, (await Policy.AdmitAsync("/guilds/7/roles", default)).Priority);
-        Assert.Equal(RestPriority.High, (await Policy.AdmitAsync("/channels/5/messages", default)).Priority);
+        RestTicket inChannel = await Policy.AdmitAsync("/channels/5/messages", default);
+        Assert.Equal(7UL, inChannel.GuildId); // the channel's server rule (Low) applies to this call as well
+        Assert.Equal(RestPriority.High, inChannel.Priority);
+
+        // Control: without the channel's rule, the same route takes its server's rule, so the High above is the channel's own
+        _traffic.RemoveChannelRule(5);
+        Assert.Equal(RestPriority.Low, (await Policy.AdmitAsync("/channels/5/messages", default)).Priority);
     }
 
     [Fact]
@@ -105,7 +137,7 @@ public class TrafficRuleTests
     }
 }
 
-public class HeavyServerTests
+public sealed class HeavyServerTests : IDisposable
 {
     private readonly RateLimiter _limiter = new();
     private readonly List<KeyValuePair<ulong, ServerCounters>> _servers = [];
@@ -128,6 +160,8 @@ public class HeavyServerTests
             _servers.Add(new(id, quiet));
         }
     }
+
+    public void Dispose() => _limiter.Dispose();
 
     private void Second(int calls, int messages = 0, ulong channel = 1)
     {
