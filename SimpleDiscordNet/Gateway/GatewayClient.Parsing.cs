@@ -44,8 +44,8 @@ internal sealed partial class GatewayClient
             Discriminator = ushort.TryParse(GetStringOrNull(obj, "discriminator"), NumberStyles.None, CultureInfo.InvariantCulture, out ushort discriminator) ? discriminator : (ushort)0,
             Global_Name = GetStringOrNull(obj, "global_name"),
             Avatar = GetStringOrNull(obj, "avatar"),
-            Bot = obj.TryGetProperty("bot", out JsonElement bot) && bot.ValueKind == JsonValueKind.True ? true : null,
-            System = obj.TryGetProperty("system", out JsonElement system) && system.ValueKind == JsonValueKind.True ? true : null,
+            Bot = GetBoolOrNull(obj, "bot"),
+            System = GetBoolOrNull(obj, "system"),
             Banner = GetStringOrNull(obj, "banner"),
             Accent_Color = GetIntOrNull(obj, "accent_color"),
             Public_Flags = GetIntOrNull(obj, "public_flags")
@@ -77,7 +77,7 @@ internal sealed partial class GatewayClient
     /// <summary>
     /// Parses a member array, skipping entries without a user object.
     /// </summary>
-    private static DiscordMember[] ParseMembers(JsonElement parent, DiscordGuild guild)
+    internal static DiscordMember[] ParseMembers(JsonElement parent, DiscordGuild guild)
     {
         if (!parent.TryGetProperty("members", out JsonElement members) || members.ValueKind != JsonValueKind.Array)
             return [];

@@ -36,6 +36,13 @@ internal static class Stage5State
         }
     }
 
+    /// <summary>The shards the coordinator has assigned to a worker.</summary>
+    public static int[] Assigned(ShardCoordinator coordinator, string processId)
+    {
+        lock (Stage3State.Lock(coordinator))
+            return Stage3State.Peers(coordinator)[processId].GetShardsSnapshot();
+    }
+
     /// <summary>The instance and start time the coordinator holds for a worker, or nulls when it has none.</summary>
     public static (string? Instance, long Started) Held(ShardCoordinator coordinator, string processId)
     {

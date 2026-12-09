@@ -477,7 +477,41 @@ public sealed class HostingSessionTests : IDisposable
     {
         WebSocket socket = WebSocket.CreateFromStream(stream ?? new MemoryStream(), new WebSocketCreationOptions { IsServer = true });
         _sockets.Add(socket);
-        return new(socket, 1024 * 1024, CancellationToken.None);
+        return new(socket, 1024 * 1024, 64 * 1024 * 1024, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task An_answer_can_wait_past_the_ordinary_limit_and_member_events_follow_it()
+    {
+        using ScriptedWebSocket wire = new();
+        using CancellationTokenSource stopping = new();
+        using HostConnection connection = new(wire, 64 * 1024, 256 * 1024, stopping.Token);
+        HostSession session = new(new HostedClient("c", "h", 10), "s", 256 * 1024, 64 * 1024);
+        Assert.True(session.Start(connection, Encoding.UTF8.GetBytes("{}"), null));
+
+        static byte[] Answer(int size) => Encoding.UTF8.GetBytes($$"""{"pad":"{{new string('x', size)}}"}""");
+        Assert.True(session.TryBeginMemberAnswer());
+        HostConnection answerConnection = session.AnswerConnection!;
+        Assert.NotNull(answerConnection);
+        Assert.True(session.DispatchAnswer(answerConnection, "GUILD_MEMBERS_CHUNK", Answer(100 * 1024)));
+        Assert.True(session.DispatchAnswer(answerConnection, "GUILD_MEMBERS_CHUNK", Answer(100 * 1024)));
+        session.Dispatch("MESSAGE_CREATE", Encoding.UTF8.GetBytes("""{"id":"2","channel_id":"1","content":"hi"}"""));
+        session.Dispatch("INTERACTION_CREATE", Encoding.UTF8.GetBytes("""{"id":"1","type":2,"token":"t"}"""));
+        session.Dispatch("GUILD_MEMBER_REMOVE", Encoding.UTF8.GetBytes("""{"guild_id":"10","user":{"id":"2"}}"""));
+        session.EndMemberAnswer();
+        Assert.Null(connection.CloseRequested); // 200 KiB is over MaxWaitingBytes but under the answer budget
+
+        Task sender = connection.RunSenderAsync();
+        for (int attempt = 0; attempt < 200 && wire.Sent.Count < 6; attempt++)
+            await Task.Delay(TimeSpan.FromMilliseconds(10), TimeProvider.System);
+        await stopping.CancelAsync();
+        await sender;
+
+        Assert.Equal(6, wire.Sent.Count); // READY, two answer chunks, the interaction, then the two held events
+        Assert.Null(connection.CloseRequested);
+        string[] names = wire.Sent.Select(frame =>
+            JsonDocument.Parse(frame.Data).RootElement.GetProperty("t").GetString()!).ToArray();
+        Assert.Equal(["READY", "GUILD_MEMBERS_CHUNK", "GUILD_MEMBERS_CHUNK", "INTERACTION_CREATE", "MESSAGE_CREATE", "GUILD_MEMBER_REMOVE"], names);
     }
 
     public void Dispose()

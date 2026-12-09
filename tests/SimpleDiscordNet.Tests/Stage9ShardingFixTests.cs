@@ -53,8 +53,10 @@ public class Stage9GrantedHoldTests : IAsyncLifetime
         Stage5State.AgeHearing(_coordinator!, "a", TimeSpan.FromSeconds(41));
         HeartbeatReply atLeaseEnd = await _workers.SendAsync("b", InstanceB, 3);
 
-        // 59 s more: 120 s since the grant, DropAfter has passed
+        // 59 s more: 120 s since the grant, DropAfter has passed. The coordinator's own tick hands the held shards
+        // over; wait for it, or the heartbeat reply and the state read below can be a tick apart
         Stage5State.AgeHearing(_coordinator!, "a", TimeSpan.FromSeconds(59));
+        await WaitForAssignedAsync(_coordinator!, "b", 4);
         HeartbeatReply afterDropAfter = await _workers.SendAsync("b", InstanceB, 4);
 
         List<int> movedToB;
@@ -66,6 +68,16 @@ public class Stage9GrantedHoldTests : IAsyncLifetime
         Assert.Empty(atLeaseEnd.Shards);        // the old code gave b its shards here, at the end of a's lease
         Assert.True(afterDropAfter.LeaseGranted);
         Assert.Equal(movedToB.Order(), afterDropAfter.Shards.Order());   // control: they are given once the hold has ended
+    }
+
+    private static async Task WaitForAssignedAsync(ShardCoordinator coordinator, string processId, int count)
+    {
+        for (int attempt = 0; attempt < 500; attempt++)
+        {
+            if (Stage5State.Assigned(coordinator, processId).Length >= count) return;
+            await Task.Delay(20);
+        }
+        Assert.Fail($"Worker {processId} wasn't assigned {count} shards within 10 seconds.");
     }
 
     [Fact]

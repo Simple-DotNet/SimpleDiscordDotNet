@@ -1,10 +1,12 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using SimpleDiscordNet.Logging;
+using SimpleDiscordNet.Serialization;
 
 namespace SimpleDiscordNet.Hosting;
 
@@ -18,35 +20,50 @@ namespace SimpleDiscordNet.Hosting;
 internal sealed class HostSession
 {
     private readonly Lock _lock = new();
-    private readonly Queue<(long Seq, byte[] Payload)> _recent = new();
+    private readonly Queue<(long Seq, byte[] Payload, bool Binary)> _recent = new();
     private readonly int _keepBytes;
     private readonly int _startingLimit;
-    private List<(string Name, byte[] Data)>? _starting = [];
+    private List<StartingEvent>? _starting = [];
     private int _startingBytes;
     private bool _ended;
     private int _recentBytes;
     private long _seq;
     private HostConnection? _connection;
+    private bool _answeringMembers;
+    private HostConnection? _answerConnection;
+    private List<(string Name, byte[] Data)>? _deferredAnswer;
+    private long _deferredBytes;
+
+    /// <summary>Bytes of events that may be held while a store member answer is being sent.</summary>
+    internal const long MaxDeferredAnswerBytes = 1024 * 1024;
+
+    /// <summary>One event held while the session starts; binary chunks carry the member block instead of JSON.</summary>
+    private sealed record StartingEvent(string Name, byte[] Data, ulong GuildId, int ChunkIndex, int ChunkCount, int MemberCount, string? Nonce, bool Binary);
 
     /// <param name="keepBytes">Bytes of events kept for resuming.</param>
     /// <param name="startingLimit">Bytes of events that may wait while the session starts; more ends the session.</param>
-    public HostSession(HostedClient client, string id, int keepBytes, int startingLimit)
+    /// <param name="memberCodec">The member chunk codec the client asked for in IDENTIFY, or 0 for JSON only.</param>
+    public HostSession(HostedClient client, string id, int keepBytes, int startingLimit, int memberCodec = 0)
     {
         Client = client;
         Id = id;
         _keepBytes = keepBytes;
         _startingLimit = startingLimit;
+        MemberCodec = memberCodec;
     }
 
     public HostedClient Client { get; }
     public string Id { get; }
+
+    /// <summary>1 when the client asked for binary columnar member chunks; 0 (or anything else) for JSON chunks.</summary>
+    public int MemberCodec { get; }
 
     /// <summary>When the session's connection ended (Environment.TickCount64), or 0 while connected or starting.</summary>
     public long DisconnectedAt { get; private set; }
 
     public bool IsConnected
     {
-        get { lock (_lock) return _connection is not null; }
+        get { lock (_lock) return _connection is { Closing: false }; }
     }
 
     /// <summary>Numbers a dispatch, keeps it for resuming and sends it if connected. Never blocks; one allocation.</summary>
@@ -55,29 +72,170 @@ internal sealed class HostSession
         lock (_lock)
         {
             if (_ended) return;
+            if (_answeringMembers && !IsAnswerCritical(name))
+            {
+                byte[] copy = data.ToArray();
+                _deferredBytes += copy.Length + 128; // a generous frame overhead for any event name
+                if (_deferredBytes > MaxDeferredAnswerBytes)
+                {
+                    _ended = true;
+                    _connection?.Close((WebSocketCloseStatus)4000, "Too far behind");
+                    return;
+                }
+                _deferredAnswer ??= [];
+                _deferredAnswer.Add((name, copy));
+                return;
+            }
             if (_starting is not null)
             {
                 _startingBytes += data.Length;
                 if (_startingBytes > _startingLimit) _ended = true; // too busy to start: the client logs in again
-                else _starting.Add((name, data.ToArray()));
+                else _starting.Add(new StartingEvent(name, data.ToArray(), 0, 0, 0, 0, null, false));
                 return;
             }
             Send(name, data);
         }
     }
 
-    private void Send(string name, ReadOnlySpan<byte> data, bool always = false)
+    /// <summary>True for an event that must not wait behind a member answer: an interaction's 3-second window and
+    /// voice credentials.</summary>
+    private static bool IsAnswerCritical(string name) => name is
+        "INTERACTION_CREATE" or "VOICE_STATE_UPDATE" or "VOICE_SERVER_UPDATE";
+
+    /// <summary>
+    /// Starts a store member answer on the session's current connection, or false when the session is ended,
+    /// disconnected or already answering. While it runs, events that can wait are held and sent after the answer, so
+    /// an older chunk can't follow a newer event.
+    /// </summary>
+    public bool TryBeginMemberAnswer()
+    {
+        lock (_lock)
+        {
+            if (_ended || _answeringMembers || _connection is not { Closing: false } connection) return false;
+            _answeringMembers = true;
+            _answerConnection = connection;
+            return true;
+        }
+    }
+
+    /// <summary>The connection the current answer started on, or null when none is running.</summary>
+    public HostConnection? AnswerConnection
+    {
+        get { lock (_lock) return _answerConnection; }
+    }
+
+    /// <summary>True while an answer's original connection is still the session's and open.</summary>
+    public bool IsAnswerConnection(HostConnection connection)
+    {
+        lock (_lock) return !_ended && !connection.Closing && ReferenceEquals(_connection, connection);
+    }
+
+    /// <summary>Bytes an answer may still queue on this session's connection.</summary>
+    public long AnswerRoom
+    {
+        get { lock (_lock) return _connection is { Closing: false } connection ? connection.AnswerRoom : 0; }
+    }
+
+    /// <summary>Ends a store member answer and sends the events it held back, in order.</summary>
+    public void EndMemberAnswer()
+    {
+        lock (_lock)
+        {
+            _answeringMembers = false;
+            _answerConnection = null;
+            if (_ended || _deferredAnswer is not { Count: > 0 } deferred)
+            {
+                _deferredAnswer = null;
+                _deferredBytes = 0;
+                return;
+            }
+            foreach ((string name, byte[] data) in deferred) Send(name, data, answer: true);
+            _deferredAnswer = null;
+            _deferredBytes = 0;
+        }
+    }
+
+    /// <summary>Sends one JSON chunk on the connection the answer started on; false if it is no longer that one.</summary>
+    public bool DispatchAnswer(HostConnection connection, string name, ReadOnlySpan<byte> data)
+    {
+        lock (_lock)
+        {
+            if (_ended || !ReferenceEquals(_connection, connection) || connection.Closing) return false;
+            Send(name, data, answer: true);
+            return true;
+        }
+    }
+
+    /// <summary>Sends one binary block on the connection the answer started on; false if it is no longer that one.</summary>
+    public bool DispatchAnswerBinary(HostConnection connection, ulong guildId, int chunkIndex, int chunkCount, int memberCount, string? nonce, ReadOnlySpan<byte> block)
+    {
+        lock (_lock)
+        {
+            if (_ended || !ReferenceEquals(_connection, connection) || connection.Closing) return false;
+            SendBinary(guildId, chunkIndex, chunkCount, memberCount, nonce, block, answer: true);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Numbers a binary member chunk, keeps it for resuming and sends it if connected. The client must have asked for
+    /// the columnar member codec in IDENTIFY.
+    /// </summary>
+    public void DispatchBinary(ulong guildId, int chunkIndex, int chunkCount, int memberCount, string? nonce, ReadOnlySpan<byte> block)
+    {
+        lock (_lock)
+        {
+            if (_ended) return;
+            if (_starting is not null)
+            {
+                byte[] copy = block.ToArray();
+                int size = copy.Length + (nonce?.Length ?? 0);
+                _startingBytes += size;
+                if (_startingBytes > _startingLimit) _ended = true;
+                else _starting.Add(new StartingEvent(string.Empty, copy, guildId, chunkIndex, chunkCount, memberCount, nonce, true));
+                return;
+            }
+            SendBinary(guildId, chunkIndex, chunkCount, memberCount, nonce, block);
+        }
+    }
+
+    /// <summary>Copies the dispatches held while the session starts, so a store built meanwhile can apply them.</summary>
+    public List<(string Name, byte[] Data)> CopyStartingEvents()
+    {
+        lock (_lock)
+        {
+            if (_starting is null) return [];
+            List<(string Name, byte[] Data)> events = [];
+            foreach (StartingEvent held in _starting)
+                if (!held.Binary) events.Add((held.Name, held.Data));
+            return events;
+        }
+    }
+
+    private void Send(string name, ReadOnlySpan<byte> data, bool always = false, bool answer = false)
     {
         long seq = ++_seq;
         byte[] payload = HostPayload.Dispatch(name, seq, data);
+        Keep(seq, payload, binary: false, always, answer);
+    }
+
+    private void SendBinary(ulong guildId, int chunkIndex, int chunkCount, int memberCount, string? nonce, ReadOnlySpan<byte> block, bool always = false, bool answer = false)
+    {
+        long seq = ++_seq;
+        byte[] payload = HostPayload.MemberChunk(seq, guildId, chunkIndex, chunkCount, memberCount, nonce, block);
+        Keep(seq, payload, binary: true, always, answer);
+    }
+
+    private void Keep(long seq, byte[] payload, bool binary, bool always, bool answer = false)
+    {
         if (_keepBytes > 0)
         {
-            _recent.Enqueue((seq, payload));
+            _recent.Enqueue((seq, payload, binary));
             _recentBytes += payload.Length;
             // The newest is always kept, even alone over the limit, so a client can resume after one large event
             while (_recentBytes > _keepBytes && _recent.Count > 1) _recentBytes -= _recent.Dequeue().Payload.Length;
         }
-        _connection?.Send(payload, always);
+        _connection?.Send(payload, binary, always, answer);
     }
 
     /// <summary>
@@ -95,7 +253,14 @@ internal sealed class HostSession
             DisconnectedAt = 0;
             Send("READY", ready, always: true);
             if (guildCreate is not null) Send("GUILD_CREATE", guildCreate, always: true);
-            foreach ((string name, byte[] data) in waiting) Send(name, data);
+            foreach (StartingEvent waitingEvent in waiting)
+            {
+                if (waitingEvent.Binary)
+                    SendBinary(waitingEvent.GuildId, waitingEvent.ChunkIndex, waitingEvent.ChunkCount, waitingEvent.MemberCount,
+                        waitingEvent.Nonce, waitingEvent.Data);
+                else
+                    Send(waitingEvent.Name, waitingEvent.Data);
+            }
             return true;
         }
     }
@@ -129,9 +294,9 @@ internal sealed class HostSession
             if (fromSeq < 0 || fromSeq > _seq) return false;
             long oldestKept = _recent.Count > 0 ? _recent.Peek().Seq : _seq + 1;
             if (fromSeq + 1 < oldestKept) return false; // some it missed are gone
-            foreach ((long seq, byte[] payload) in _recent)
+            foreach ((long seq, byte[] payload, bool binary) in _recent)
             {
-                if (seq > fromSeq) connection.Send(payload, always: true);
+                if (seq > fromSeq) connection.Send(payload, binary, always: true);
             }
             _connection?.Close(WebSocketCloseStatus.PolicyViolation, "Replaced by a new connection");
             _connection = connection;
@@ -196,8 +361,11 @@ internal sealed class HostConnection : IDisposable
     private readonly Channel<Outgoing> _outgoing = Channel.CreateUnbounded<Outgoing>(new UnboundedChannelOptions { SingleReader = true });
     private readonly CancellationTokenSource _cts;
     private readonly long _maxWaitingBytes;
+    private readonly long _maxAnswerBytes;
     // Bytes of ordinary payloads waiting, which the limit applies to
     private long _waitingBytes;
+    // Bytes of member-answer payloads waiting, which the answer budget applies to
+    private long _answerBytes;
     // 1 while a lone payload over the limit is waiting (see Send)
     private int _largeWaiting;
     private sealed record CloseReason(WebSocketCloseStatus Status, string Reason);
@@ -209,14 +377,16 @@ internal sealed class HostConnection : IDisposable
         Counted,
         Always,
         Large,
+        Answer,
     }
 
-    private readonly record struct Outgoing(byte[] Payload, Kind Kind);
+    private readonly record struct Outgoing(byte[] Payload, Kind Kind, bool Binary);
 
-    public HostConnection(WebSocket socket, long maxWaitingBytes, CancellationToken stopping)
+    public HostConnection(WebSocket socket, long maxWaitingBytes, long maxAnswerBytes, CancellationToken stopping)
     {
         _socket = socket;
         _maxWaitingBytes = maxWaitingBytes;
+        _maxAnswerBytes = maxAnswerBytes;
         _cts = CancellationTokenSource.CreateLinkedTokenSource(stopping);
     }
 
@@ -236,11 +406,33 @@ internal sealed class HostConnection : IDisposable
     /// GUILD_CREATE) doesn't disconnect every client; it doesn't count towards the limit while it waits, so the events
     /// after it don't disconnect the client either. <paramref name="always"/> queues it whatever is waiting, without
     /// counting it: for a login's READY and GUILD_CREATE and a resume's missed events, whose size the host bounds itself.
+    /// <paramref name="answer"/> charges it to the member-answer budget instead: a large answer may queue without
+    /// disconnecting a slow client, up to <see cref="AnswerRoom"/>.
     /// </summary>
-    public void Send(byte[] payload, bool always = false)
+    public void Send(byte[] payload, bool binary = false, bool always = false, bool answer = false)
     {
-        Kind kind = Kind.Always;
-        if (!always)
+        Kind kind;
+        if (answer)
+        {
+            if (_maxAnswerBytes <= 0)
+            {
+                Close((WebSocketCloseStatus)4000, "Too far behind");
+                return;
+            }
+            long queued = Interlocked.Add(ref _answerBytes, payload.Length);
+            if (queued > _maxAnswerBytes)
+            {
+                Interlocked.Add(ref _answerBytes, -payload.Length);
+                Close((WebSocketCloseStatus)4000, "Too far behind");
+                return;
+            }
+            kind = Kind.Answer;
+        }
+        else if (always)
+        {
+            kind = Kind.Always;
+        }
+        else
         {
             kind = Kind.Counted;
             long waiting = Interlocked.Add(ref _waitingBytes, payload.Length);
@@ -256,17 +448,27 @@ internal sealed class HostConnection : IDisposable
                 kind = Kind.Large;
             }
         }
-        if (!_outgoing.Writer.TryWrite(new Outgoing(payload, kind)))
+        if (!_outgoing.Writer.TryWrite(new Outgoing(payload, kind, binary)))
         {
-            Sent(new Outgoing(payload, kind));
+            Sent(new Outgoing(payload, kind, binary));
             Close((WebSocketCloseStatus)4000, "Too far behind");
         }
     }
+
+    /// <summary>Bytes of member answer that may still be queued on this connection.</summary>
+    public long AnswerRoom => _maxAnswerBytes <= 0 ? 0 : Math.Max(0, _maxAnswerBytes - Interlocked.Read(ref _answerBytes));
+
+    /// <summary>The close status a close was requested with, or null (tests and diagnostics).</summary>
+    internal WebSocketCloseStatus? CloseRequested => Volatile.Read(ref _closeWith)?.Status;
+
+    /// <summary>True once a close was requested; queued payloads may still drain.</summary>
+    public bool Closing => Volatile.Read(ref _closeWith) is not null;
 
     /// <summary>A payload left the queue (sent, or never queued): it no longer counts.</summary>
     private void Sent(Outgoing outgoing)
     {
         if (outgoing.Kind == Kind.Counted) Interlocked.Add(ref _waitingBytes, -outgoing.Payload.Length);
+        else if (outgoing.Kind == Kind.Answer) Interlocked.Add(ref _answerBytes, -outgoing.Payload.Length);
         else if (outgoing.Kind == Kind.Large) Volatile.Write(ref _largeWaiting, 0);
     }
 
@@ -291,7 +493,8 @@ internal sealed class HostConnection : IDisposable
         {
             await foreach (Outgoing outgoing in _outgoing.Reader.ReadAllAsync(_cts.Token).ConfigureAwait(false))
             {
-                await _socket.SendAsync(outgoing.Payload, WebSocketMessageType.Text, true, _cts.Token).ConfigureAwait(false);
+                await _socket.SendAsync(outgoing.Payload,
+                    outgoing.Binary ? WebSocketMessageType.Binary : WebSocketMessageType.Text, true, _cts.Token).ConfigureAwait(false);
                 Sent(outgoing);
             }
 
@@ -353,6 +556,43 @@ internal static class HostPayload
     }
 
     private static readonly SearchValues<char> EventNameChars = SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+
+    /// <summary>
+    /// A binary member chunk: the framing the host sends for one stored member block. The block keeps its own codec
+    /// header and is not decoded or re-encoded on the way.
+    /// </summary>
+    public static byte[] MemberChunk(long seq, ulong guildId, int chunkIndex, int chunkCount, int memberCount, string? nonce, ReadOnlySpan<byte> block)
+    {
+        byte codec = block.Length > 0 ? block[0] : ColumnarJson.CodecRaw;
+        byte version = block.Length > 1 ? block[1] : ColumnarJson.Version;
+        int nonceLength = nonce is null ? 0 : Encoding.UTF8.GetByteCount(nonce);
+        if (nonceLength > 255) nonceLength = 0;
+        byte[] payload = new byte[4 + 8 + 8 + 4 + 4 + 2 + 1 + nonceLength + block.Length];
+        Span<byte> span = payload;
+        span[0] = ColumnarJson.MemberChunkKind;
+        span[1] = codec;
+        span[2] = version;
+        span[3] = 0; // flags
+        int offset = 4;
+        BinaryPrimitives.WriteUInt64LittleEndian(span[offset..], (ulong)seq);
+        offset += 8;
+        BinaryPrimitives.WriteUInt64LittleEndian(span[offset..], guildId);
+        offset += 8;
+        BinaryPrimitives.WriteUInt32LittleEndian(span[offset..], (uint)chunkIndex);
+        offset += 4;
+        BinaryPrimitives.WriteUInt32LittleEndian(span[offset..], (uint)chunkCount);
+        offset += 4;
+        BinaryPrimitives.WriteUInt16LittleEndian(span[offset..], (ushort)Math.Clamp(memberCount, 0, ushort.MaxValue));
+        offset += 2;
+        span[offset++] = (byte)nonceLength;
+        if (nonceLength > 0)
+        {
+            Encoding.UTF8.GetBytes(nonce!, span.Slice(offset, nonceLength));
+            offset += nonceLength;
+        }
+        block.CopyTo(span[offset..]);
+        return payload;
+    }
 
     public static byte[] Hello(int heartbeatMs) => Encoding.UTF8.GetBytes($"{{\"op\":10,\"d\":{{\"heartbeat_interval\":{heartbeatMs.ToString(CultureInfo.InvariantCulture)}}}}}");
 
@@ -486,7 +726,7 @@ internal sealed class HostGatewayHandler(ServerHosting host, NativeLogger logger
 
     public async Task RunAsync(WebSocket socket, CancellationToken stopping)
     {
-        using HostConnection connection = new(socket, host.Options.MaxWaitingBytes, stopping);
+        using HostConnection connection = new(socket, host.Options.MaxWaitingBytes, host.Options.MaxMemberAnswerBytes, stopping);
         Task sender = connection.RunSenderAsync();
         ConnectionState state = new();
         // HeartbeatInterval is at most an hour (see its Validate), so this fits
@@ -612,6 +852,16 @@ internal sealed class HostGatewayHandler(ServerHosting host, NativeLogger logger
         }
     }
 
+    /// <summary>The member chunk codec the client advertised in IDENTIFY, or 0 for JSON chunks.</summary>
+    private static int MemberCodecOf(JsonElement identify)
+    {
+        if (identify.ValueKind != JsonValueKind.Object
+            || !identify.TryGetProperty("sdn"u8, out JsonElement sdn) || sdn.ValueKind != JsonValueKind.Object
+            || !sdn.TryGetProperty("memberCodec"u8, out JsonElement codec) || codec.ValueKind != JsonValueKind.Number
+            || !codec.TryGetInt32(out int value)) return 0;
+        return value == ColumnarJson.MemberCodecColumnar ? value : 0;
+    }
+
     private async Task HandleAsync(HostConnection connection, ConnectionState state, ReadOnlyMemory<byte> message)
     {
         JsonDocument doc;
@@ -658,7 +908,7 @@ internal sealed class HostGatewayHandler(ServerHosting host, NativeLogger logger
                         connection.Send(HostPayload.InvalidSession);
                         return;
                     }
-                    HostSession? created = host.NewSession(client);
+                    HostSession? created = host.NewSession(client, MemberCodecOf(d));
                     if (created is null) { connection.Close(AuthenticationFailed, "Authentication failed"); return; }
                     // Accepted: building the READY takes REST calls, which may outlast the time limit for logging in.
                     // They run beside this loop, so the client's heartbeats are still answered meanwhile

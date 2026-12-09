@@ -238,6 +238,9 @@ internal sealed class FakeConnection(WebSocket socket, string path)
     public Task SendAsync(string json)
         => Socket.SendAsync(Encoding.UTF8.GetBytes(json), WebSocketMessageType.Text, true, CancellationToken.None);
 
+    public Task SendBinaryAsync(byte[] frame)
+        => Socket.SendAsync(frame, WebSocketMessageType.Binary, true, CancellationToken.None);
+
     public Task HelloAsync(int heartbeatIntervalMs = 60000)
         => SendAsync($$"""{"op":10,"d":{"heartbeat_interval":{{heartbeatIntervalMs.ToString(System.Globalization.CultureInfo.InvariantCulture)}}},"s":null,"t":null}""");
 

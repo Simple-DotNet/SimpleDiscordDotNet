@@ -141,6 +141,19 @@ public sealed record ServerHostingOptions
     public int ClientGatewayRequestsPerMinute { get; init; } = 10;
 
     /// <summary>
+    /// Keep a live, per-guild copy of the guild's data (guild, channels, threads, roles, emojis, stickers, scheduled
+    /// events, soundboard sounds, stage instances and members) built from the bot's gateway events, and answer a hosting
+    /// client's login and member request from it: no Discord guild REST calls per login, and member chunks sent in a
+    /// compact columnar format to clients that support it.
+    /// <para>
+    /// The bot needs the Server Members intent for member lists. A client still asks for members the way it always does
+    /// (AutoLoadFullGuildData, or its own op 8); nothing is pushed at a client that does not ask. Default false: the
+    /// store is not built and behaviour is unchanged.
+    /// </para>
+    /// </summary>
+    public bool CacheGuildData { get; init; }
+
+    /// <summary>
     /// The shortest time between two logins (IDENTIFY) of one client, across its connections. Each login costs the bot
     /// calls to Discord to build the client's server data. A login sooner than this gets opcode 9 (invalid session), as
     /// Discord answers a bot that logs in too fast, and the client tries again. Resuming isn't limited. Default 5
@@ -166,6 +179,14 @@ public sealed record ServerHostingOptions
     /// Default 1 MiB.
     /// </summary>
     public int MaxWaitingBytes { get; init; } = 1024 * 1024;
+
+    /// <summary>
+    /// Bytes of a stored member answer that may be queued for one connection, including the binary chunks. Unlike
+    /// <see cref="MaxWaitingBytes"/>, a slow client isn't disconnected just because the answer is large: the answer is
+    /// streamed within this budget. A larger answer is passed to Discord instead. 0 turns store answers off. Default
+    /// 64 MiB.
+    /// </summary>
+    public int MaxMemberAnswerBytes { get; init; } = 64 * 1024 * 1024;
 
     /// <summary>
     /// How often clients must heartbeat. Discord uses about 41 seconds. At least 1 second and at most 1 hour. A client
@@ -285,6 +306,7 @@ public sealed record ServerHostingOptions
         if (ResumeWindow < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(ResumeWindow));
         if (ResumeBufferBytes < 0) throw new ArgumentOutOfRangeException(nameof(ResumeBufferBytes));
         if (MaxWaitingBytes < 64 * 1024) throw new ArgumentOutOfRangeException(nameof(MaxWaitingBytes), "Must be at least 64 KiB.");
+        if (MaxMemberAnswerBytes < 0) throw new ArgumentOutOfRangeException(nameof(MaxMemberAnswerBytes));
         // Sent to clients in milliseconds as a 32-bit number, and the host waits 1.5 times it before closing a silent client
         if (HeartbeatInterval < TimeSpan.FromSeconds(1) || HeartbeatInterval > MaxHeartbeatInterval)
             throw new ArgumentOutOfRangeException(nameof(HeartbeatInterval), "Must be between 1 second and 1 hour.");

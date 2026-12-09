@@ -2,6 +2,7 @@
 using System.Net.WebSockets;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using SimpleDiscordNet.Serialization;
 
 namespace SimpleDiscordNet.Gateway;
 
@@ -141,7 +142,10 @@ internal sealed partial class GatewayClient
                 intents = (int)intents,
                 properties = new IdentifyConnectionProperties(),
                 shard = ShardId.HasValue && TotalShards.HasValue ? [ShardId.Value, TotalShards.Value] : null,
-                presence = presence?.Value
+                presence = presence?.Value,
+                // Only a custom gateway can answer it, and a raw-only client has no typed event to read the binary
+                // chunks with, so neither Discord nor raw mode is offered the codec
+                sdn = offerMemberCodec && !rawMode ? new IdentifySdn { memberCodec = ColumnarJson.MemberCodecColumnar } : null
             }
         };
         System.Buffers.ArrayBufferWriter<byte> buffer = WriteIdentify(identify);

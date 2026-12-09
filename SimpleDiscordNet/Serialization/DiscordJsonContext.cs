@@ -89,6 +89,7 @@ namespace SimpleDiscordNet.Serialization;
 [JsonSerializable(typeof(GatewayPayload))]
 [JsonSerializable(typeof(Identify))]
 [JsonSerializable(typeof(IdentifyPayload))]
+[JsonSerializable(typeof(IdentifySdn))]
 [JsonSerializable(typeof(IdentifyConnectionProperties))]
 [JsonSerializable(typeof(Heartbeat))]
 [JsonSerializable(typeof(Resume))]

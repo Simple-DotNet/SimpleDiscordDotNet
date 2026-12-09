@@ -19,6 +19,17 @@ internal sealed class IdentifyPayload
 
     // The presence the session starts with: the last one the bot asked for on this connection, left out when none
     public JsonElement? presence { get; set; }
+
+    // The member chunk codec this client understands, for a host that keeps guild data. Discord ignores it.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IdentifySdn? sdn { get; set; }
+}
+
+internal sealed class IdentifySdn
+{
+    /// <summary>1 = binary columnar member chunks; absent or 0 = JSON chunks only.</summary>
+    [JsonPropertyName("memberCodec")]
+    public int memberCodec { get; set; }
 }
 
 internal sealed class IdentifyConnectionProperties

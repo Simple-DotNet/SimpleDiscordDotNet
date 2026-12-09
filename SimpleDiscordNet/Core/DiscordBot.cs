@@ -318,7 +318,7 @@ public sealed partial class DiscordBot : IDiscordBot
 
             default:
                 // Default: Single gateway (no sharding)
-                _gateway = new GatewayClient(protectedToken, intents, json, debugLog: gatewayDebugLog, gatewayUri: addresses.Gateway, followResumeUrl: !addresses.CustomGateway, rawMode: rawMode, useProxy: addresses.UseProxy, hostTrust: addresses.Trust, hostEncryption: addresses.Encryption);
+                _gateway = new GatewayClient(protectedToken, intents, json, debugLog: gatewayDebugLog, gatewayUri: addresses.Gateway, followResumeUrl: !addresses.CustomGateway, rawMode: rawMode, useProxy: addresses.UseProxy, hostTrust: addresses.Trust, hostEncryption: addresses.Encryption, offerMemberCodec: addresses.CustomGateway);
                 _singleShard = new Shard(_gateway, 0, 1, logger);
                 break;
         }
@@ -4349,10 +4349,15 @@ public Task<DiscordMember?> ModifyGuildMemberAsync(ulong guildId, ulong userId, 
             _cache.SetChannels(evt.Guild.Id, evt.Channels, keepThreads: false);
         }
 
-        // Cache members from GUILD_CREATE (partial list)
+        // Cache members from GUILD_CREATE. Discord lists only some of them for a large server (member_count is the real
+        // number), so a partial list is merged: replacing with it would drop members the cache already has, which is
+        // what happens when a bot reconnects. A complete list replaces, so members who left while it was away are gone.
         if (evt.Members is not null && evt.Members.Length > 0)
         {
-            _cache.SetMembers(evt.Guild.Id, evt.Members);
+            if (evt.Guild.Member_Count is int count && evt.Members.Length < count)
+                _cache.MergeCreateMembers(evt.Guild.Id, evt.Members);
+            else
+                _cache.SetMembers(evt.Guild.Id, evt.Members);
         }
 
         // Cache threads from GUILD_CREATE (threads are channels)
