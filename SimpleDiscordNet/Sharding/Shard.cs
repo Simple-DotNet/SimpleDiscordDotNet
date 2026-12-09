@@ -43,7 +43,7 @@ internal sealed class Shard : IDisposable
         _totalShards = totalShards;
         _logger = logger;
         addresses ??= DiscordAddresses.Default;
-        _gateway = new GatewayClient(token, intents, json, shardId, totalShards, gatewayDebugLog, addresses.Gateway, identifyGate, followResumeUrl: !addresses.CustomGateway, rawMode: rawMode, useProxy: addresses.UseProxy, hostTrust: addresses.Trust, hostEncryption: addresses.Encryption, identifySent: identifySent);
+        _gateway = new GatewayClient(token, intents, json, shardId, totalShards, gatewayDebugLog, addresses.Gateway, identifyGate, followResumeUrl: !addresses.CustomGateway, rawMode: rawMode, useProxy: addresses.UseProxy, hostTrust: addresses.Trust, hostEncryption: addresses.Encryption, identifySent: identifySent, offerMemberCodec: addresses.CustomGateway);
         _ownsGateway = true;
         _time = TimeProvider.System;
 

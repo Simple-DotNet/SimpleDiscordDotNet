@@ -25,7 +25,8 @@ internal sealed partial class GatewayClient(
     bool useProxy = true,
     Core.HostCertificateTrust? hostTrust = null,
     Core.HostEncryptionClient? hostEncryption = null,
-    Action<int>? identifySent = null)
+    Action<int>? identifySent = null,
+    bool offerMemberCodec = false)
     : IDisposable
 {
     // A ClientWebSocket, or the encrypting socket over one when this library's encryption is on (Core.HostEncryptionClient)

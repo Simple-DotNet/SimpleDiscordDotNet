@@ -319,6 +319,28 @@ internal sealed class EntityCache
     private ConcurrentDictionary<ulong, DiscordMember> GetMemberIndex(ulong guildId)
         => _memberIndexByGuild.GetOrAdd(guildId, static _ => new ConcurrentDictionary<ulong, DiscordMember>());
 
+    /// <summary>
+    /// Adds or updates the members of a large server's GUILD_CREATE (Discord lists only some of them) without removing
+    /// the ones it doesn't list: a member who left comes from GUILD_MEMBER_REMOVE, not from a list Discord trimmed. A
+    /// member read in flight (<see cref="BeginMemberLoad"/>) keeps its record of removals: this ends nothing.
+    /// </summary>
+    internal void MergeCreateMembers(ulong guildId, IReadOnlyList<DiscordMember> members)
+    {
+        if (Disabled || members.Count == 0) return;
+        if (!_guilds.ContainsKey(guildId)) return;
+        ServerChanges changes = ChangesOf(guildId);
+        lock (changes)
+        {
+            _removedWhileLoading.TryGetValue(guildId, out ConcurrentDictionary<ulong, byte>? removed);
+            List<DiscordMember> listed = new(members.Count);
+            foreach (DiscordMember member in members)
+            {
+                if (removed?.ContainsKey(member.User.Id) != true) listed.Add(member);
+            }
+            StoreMembers(guildId, listed);
+        }
+    }
+
     public IReadOnlyList<DiscordGuild> SnapshotGuilds() => _guilds.Values.OrderBy(g => g.Id).ToArray();
 
     public IReadOnlyList<DiscordChannel> SnapshotChannels()

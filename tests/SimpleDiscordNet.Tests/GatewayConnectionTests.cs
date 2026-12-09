@@ -1,7 +1,11 @@
 using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text.Json;
+using SimpleDiscordNet.Entities;
+using SimpleDiscordNet.Events;
 using SimpleDiscordNet.Gateway;
+using SimpleDiscordNet.Hosting;
+using SimpleDiscordNet.Serialization;
 using Xunit;
 
 namespace SimpleDiscordNet.Tests;
@@ -45,6 +49,62 @@ public class GatewayConnectionTests : IDisposable
         JsonElement identify = await connection.ReceiveOpAsync(2);
 
         Assert.Equal("secret-token", identify.GetProperty("d").GetProperty("token").GetString());
+    }
+
+    [Fact]
+    public async Task The_member_codec_is_offered_only_for_a_custom_gateway_and_not_in_raw_mode()
+    {
+        using FakeGateway server = new();
+
+        async Task<JsonElement> IdentifyAsync(GatewayClient client)
+        {
+            await client.ConnectAsync(CancellationToken.None);
+            FakeConnection connection = await server.NextConnectionAsync();
+            await connection.HelloAsync();
+            return await connection.ReceiveOpAsync(2);
+        }
+
+        using (GatewayClient plain = new("secret-token", DiscordIntents.Guilds, Json.Options, gatewayUri: server.Uri, useProxy: false))
+            Assert.False((await IdentifyAsync(plain)).GetProperty("d").TryGetProperty("sdn", out _));
+
+        using (GatewayClient codec = new("secret-token", DiscordIntents.Guilds, Json.Options, gatewayUri: server.Uri, useProxy: false, offerMemberCodec: true))
+        {
+            JsonElement identify = await IdentifyAsync(codec);
+            Assert.Equal(1, identify.GetProperty("d").GetProperty("sdn").GetProperty("memberCodec").GetInt32());
+        }
+
+        // Raw mode raises no typed GuildMembersChunk, so a binary chunk would have no reader
+        using (GatewayClient raw = new("secret-token", DiscordIntents.Guilds, Json.Options, gatewayUri: server.Uri, rawMode: true, useProxy: false, offerMemberCodec: true))
+            Assert.False((await IdentifyAsync(raw)).GetProperty("d").TryGetProperty("sdn", out _));
+    }
+
+    [Fact]
+    public async Task A_binary_member_chunk_reaches_the_typed_event()
+    {
+        using FakeGateway server = new();
+        using GatewayClient client = new("secret-token", DiscordIntents.Guilds | DiscordIntents.GuildMembers, Json.Options,
+            gatewayUri: server.Uri, useProxy: false, offerMemberCodec: true);
+        TaskCompletionSource<GuildMembersChunkEvent> received = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.GuildMembersChunk += (_, chunk) => received.TrySetResult(chunk);
+
+        await client.ConnectAsync(CancellationToken.None);
+        FakeConnection connection = await server.NextConnectionAsync();
+        await connection.HelloAsync();
+        await connection.ReceiveOpAsync(2); // IDENTIFY
+        await connection.ReadyAsync("session-1", server.ResumeUrl);
+
+        using JsonDocument document = JsonDocument.Parse("""[{"user":{"id":"101","username":"alice"},"roles":[],"joined_at":"2024-01-01T00:00:00.000000+00:00"}]""");
+        byte[] block = ColumnarJson.Encode(document.RootElement);
+        await connection.SendBinaryAsync(HostPayload.MemberChunk(2, 10, 0, 1, 1, "nonce", block));
+
+        GuildMembersChunkEvent chunk = await received.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(10UL, chunk.GuildId);
+        Assert.Equal(0, chunk.ChunkIndex);
+        Assert.Equal(1, chunk.ChunkCount);
+        Assert.Equal("nonce", chunk.Nonce);
+        DiscordMember member = Assert.Single(chunk.Members);
+        Assert.Equal(101UL, member.User.Id);
+        Assert.Equal("alice", member.User.Username);
     }
 
     [Fact]

@@ -130,6 +130,13 @@ internal sealed partial class GatewayClient
                         continue;
                     }
 
+                    if (result.MessageType == WebSocketMessageType.Binary)
+                    {
+                        // The host's columnar member chunk, negotiated in IDENTIFY; everything else is JSON text
+                        HandleMemberChunk(memoryStream.GetBuffer().AsSpan(0, (int)memoryStream.Length));
+                        continue;
+                    }
+
                     ReadOnlySpan<byte> jsonBytes = memoryStream.GetBuffer().AsSpan(0, (int)memoryStream.Length);
                     GatewayPayload? payload = JsonSerializer.Deserialize<GatewayPayload>(jsonBytes, json);
                     if (payload == null) continue;

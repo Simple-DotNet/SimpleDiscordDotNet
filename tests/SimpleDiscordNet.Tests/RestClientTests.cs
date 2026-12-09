@@ -66,8 +66,9 @@ public class RestClientTests
         await fixture.Rest.PostAsync("/x", new CreateGuildRoleRequest { name = "r" }, Ct);
 
         string userAgent = Assert.Single(fixture.Handler.Requests).Headers.UserAgent.ToString();
+        string version = typeof(SimpleDiscordNet.DiscordBot).Assembly.GetName().Version!.ToString(3);
         Assert.StartsWith("DiscordBot (https://", userAgent);
-        Assert.EndsWith("1.12.0)", userAgent);
+        Assert.EndsWith($"{version})", userAgent);
     }
 
     [Fact]

@@ -85,6 +85,7 @@ Every item links to a wiki page with a simple example, a more realistic one, and
 - Raw gateway events and a gateway-only mode: [Raw Mode](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Raw-Mode), [Owner Events](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Owner-Events)
 - Your own REST calls: [Raw REST Calls](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Raw-REST-Calls)
 - Hosting other bots, custom addresses and proxies: [Server Hosting](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Server-Hosting), [Custom Addresses and Proxy](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Custom-Addresses-and-Proxy)
+- Hosted guild cache and diagnostics: [Server Hosting](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Server-Hosting), [API: Hosting](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/API-Hosting#serverhosting)
 - Speed and Native AOT: [Performance](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Performance-Optimizations)
 
 **Setup and reference**
@@ -107,6 +108,10 @@ Join the Discord community for support, discussions and updates: https://discord
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
 
 ## Version History
+
+### v1.13.0
+
+Adds the opt-in hosted guild cache for server hosting: store-backed logins, streamed JSON and binary member answers, bounded memory, resume replay, and diagnostic `GuildCaches` snapshots for tests and raw-mode development. There are no breaking changes; turn it on with `CacheGuildData = true` and give the bot the Server Members intent. See the full [Changelog 1.13.0](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Changelog-1.13.0).
 
 ### v1.12.0
 

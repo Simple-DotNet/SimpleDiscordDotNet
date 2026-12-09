@@ -7,7 +7,7 @@
         <Nullable>enable</Nullable>
 
         <AssemblyName>SimpleDiscordDotNet</AssemblyName>
-        <Version>1.12.0</Version>
+        <Version>1.13.0</Version>
 
         <IsPackable>true</IsPackable>
 
@@ -23,7 +23,7 @@
         <PackageProjectUrl>https://simpledotnet.com/projects/simple-discord-dotnet/</PackageProjectUrl>
         <RepositoryUrl>https://github.com/Simple-DotNet/SimpleDiscordDotNet</RepositoryUrl>
         <RepositoryType>git</RepositoryType>
-        <PackageReleaseNotes>v1.12.0: Adds sharding in one process or across machines (experimental), a raw mode, server hosting for other bots, custom API and gateway addresses with proxy support, run-time commands, per-server and global command registration with server lists, more than 40 event attributes, traffic control, statistics, message queues, a server index and shard information for the bot owner. Cached lookups such as GetGuildAsync and GetMemberAsync now return ValueTask. Removes [GuildOnly], [AllowInDMs], the development-mode settings and InteractionContext.ShardId. Cluster traffic is now encrypted, so upgrade all nodes together. Includes behavior changes, so re-sync your commands and read the upgrade notes: https://github.com/Simple-DotNet/SimpleDiscordDotNet#v1120</PackageReleaseNotes>
+        <PackageReleaseNotes>v1.13.0: Adds the opt-in hosted guild cache for server hosting. A host can keep each served server's guild data, serve its client's login without Discord calls, and answer whole-server member requests as JSON or binary columnar chunks within MaxMemberAnswerBytes. Adds ServerHosting.GuildCaches and HostedGuildCacheInfo diagnostics for tests, status tools and raw-mode development, plus binary chunk resume and live verification on 7- and 2,863-member guilds. No breaking changes; CacheGuildData is off by default. Read the upgrade notes: https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Changelog-1.13.0</PackageReleaseNotes>
 
         <!-- AOT compatibility -->
         <IsAotCompatible>true</IsAotCompatible>

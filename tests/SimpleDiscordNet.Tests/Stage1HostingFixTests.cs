@@ -254,7 +254,7 @@ public sealed class Stage1HostingFixTests
     public void A_login_larger_than_the_waiting_limit_is_sent_without_closing()
     {
         using WebSocket socket = WebSocket.CreateFromStream(new MemoryStream(), new WebSocketCreationOptions { IsServer = true });
-        using HostConnection connection = new(socket, 64 * 1024, CancellationToken.None);
+        using HostConnection connection = new(socket, 64 * 1024, 64 * 1024 * 1024, CancellationToken.None);
         HostSession session = new(new HostedClient("c", "h", 10), "s", 256 * 1024, 64 * 1024);
         byte[] ready = Encoding.UTF8.GetBytes($$"""{"v":10,"pad":"{{new string('r', 50 * 1024)}}"}""");
         byte[] guild = Encoding.UTF8.GetBytes($$"""{"id":"10","pad":"{{new string('g', 50 * 1024)}}"}""");

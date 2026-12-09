@@ -20,6 +20,7 @@ using SimpleDiscordNet.Primitives;
 using SimpleDiscordNet.Rest;
 using SimpleDiscordNet.Sharding;
 using SimpleDiscordNet.Sharding.Models;
+using SimpleDiscordNet.Serialization;
 using SimpleDiscordNet.Statistics;
 using SimpleDiscordNet.Web;
 
@@ -154,6 +155,25 @@ Check("message search page", () => SmokeJson.From<MessageSearchResponse>("""{"me
 Check("poll on a message", () => SmokeJson.From<DiscordPoll>("""{"question":{"text":"Q"},"answers":[{"answer_id":1,"poll_media":{"text":"A"}}]}""", json)!.Answers[0].Answer_Id == 1);
 Check("heartbeat", () => SmokeJson.To(new Heartbeat { d = null }, json) == """{"op":1,"d":null}""");
 Check("identify", () => SmokeJson.To(new Identify { d = new IdentifyPayload { token = "T", intents = 1 } }, json).Contains("\"intents\":1"));
+Check("identify member codec", () => SmokeJson.To(new Identify
+{
+    d = new IdentifyPayload { token = "T", intents = 1, sdn = new IdentifySdn { memberCodec = ColumnarJson.MemberCodecColumnar } }
+}, json).Contains("\"memberCodec\":1"));
+Check("member chunk codec", () =>
+{
+    using JsonDocument document = JsonDocument.Parse("""[{"user":{"id":"1","username":"u"},"roles":[],"joined_at":"2024-01-01T00:00:00.000000+00:00"}]""");
+    byte[] block = ColumnarJson.Encode(document.RootElement);
+    DiscordMember[]? members = MemberChunkCodec.TryDecode(block, new DiscordGuild { Id = 1, Name = "g" });
+    return members is { Length: 1 } && members[0].User.Id == 1 && members[0].User.Username == "u";
+});
+Check("hosted guild store", () =>
+{
+    using JsonDocument guild = JsonDocument.Parse("""{"id":"10","name":"g","member_count":1,"members":[{"user":{"id":"1","username":"u"},"roles":[],"joined_at":"2024-01-01T00:00:00.000000+00:00"}]}""");
+    HostedGuildStore store = new(10);
+    if (!store.Build(guild.RootElement)) return false;
+    GuildSnapshot snapshot = store.Snapshot();
+    return snapshot.MembersComplete && snapshot.Members.Length == 1 && snapshot.Members[0].Count == 1 && store.TryGetMember(1, out _);
+});
 Check("presence", () => SmokeJson.To(new UpdatePresence { d = new UpdatePresencePayload { activities = [BotActivity.Game("x")] } }, json).Contains("\"name\":\"x\""));
 Check("gateway frame", () => SmokeJson.From<GatewayPayload>("""{"op":10,"d":{"heartbeat_interval":41250},"s":null,"t":null}""", json)!.op == 10);
 

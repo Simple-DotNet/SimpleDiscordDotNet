@@ -284,6 +284,42 @@ public sealed class ServerHosting : IAsyncDisposable
     /// <summary>Hosted servers where a client holds the bot's voice connection (it sent a voice state with a channel).</summary>
     private readonly ConcurrentDictionary<ulong, byte> _clientVoice = new();
 
+    /// <summary>Per hosted server: its live guild data, when the host keeps a copy (see ServerHostingOptions.CacheGuildData).</summary>
+    private readonly ConcurrentDictionary<ulong, HostedGuildStore> _guildStores = new();
+
+    /// <summary>Per hosted server: how its cache answered; surfaced by <see cref="GuildCaches"/>.</summary>
+    private readonly ConcurrentDictionary<ulong, CacheCounters> _cacheCounters = new();
+
+    /// <summary>
+    /// Striped locks that order store application with a login's store build. Fixed size, so serving many guilds over
+    /// weeks doesn't grow an entry per guild; a stripe may be shared by a few guilds.
+    /// </summary>
+    private readonly Lock[] _storeLocks = CreateStoreLocks(256);
+
+    private static Lock[] CreateStoreLocks(int count)
+    {
+        Lock[] locks = new Lock[count];
+        for (int i = 0; i < locks.Length; i++) locks[i] = new Lock();
+        return locks;
+    }
+
+    /// <summary>The full member read in flight for a server, shared by the sessions that ask meanwhile.</summary>
+    private readonly ConcurrentDictionary<ulong, Lazy<Task<bool>>> _memberReads = new();
+
+    /// <summary>When a failed member read was last logged, per server, so a bot without the intent doesn't flood the log.</summary>
+    private readonly ConcurrentDictionary<ulong, long> _storeWarned = new();
+
+    /// <summary>When a failed member read may be tried again, per server (Environment.TickCount64).</summary>
+    private readonly ConcurrentDictionary<ulong, long> _memberReadRetry = new();
+
+    private static readonly long StoreWarnMs = (long)TimeSpan.FromMinutes(10).TotalMilliseconds;
+    private static readonly long MemberReadRetryMs = (long)TimeSpan.FromSeconds(30).TotalMilliseconds;
+    private const int MemberPageSize = 1000;
+    private const int MemberMaxPages = 1000;
+    private const int MemberChunkMembers = 100;
+    // The gateway frame around a chunk: {"op":0,"s":<seq>,"t":"GUILD_MEMBERS_CHUNK","d":...}
+    private const int MemberChunkFrameOverhead = 64;
+
     /// <summary>The bot's user ID, known once a client logged in.</summary>
     private ulong _botUserId;
 
@@ -484,6 +520,12 @@ public sealed class ServerHosting : IAsyncDisposable
         _backend.Commands.RemoveClient(guildId); // its commands leave the server too (marked now, sent in the background)
         _clientVoice.TryRemove(guildId, out _);
         _components.TryRemove(guildId, out _);
+        // Its guild data and what a read in flight would answer with; the read itself ends into the dropped object
+        _guildStores.TryRemove(guildId, out _);
+        _cacheCounters.TryRemove(guildId, out _);
+        _memberReads.TryRemove(guildId, out _);
+        _storeWarned.TryRemove(guildId, out _);
+        _memberReadRetry.TryRemove(guildId, out _);
         foreach ((string token, (ulong guild, long _)) in _interactions)
         {
             if (guild == guildId) _interactions.TryRemove(token, out _);
@@ -494,6 +536,77 @@ public sealed class ServerHosting : IAsyncDisposable
     public IReadOnlyList<HostedClientInfo> Clients
     {
         get => _byKey.Values.Select(static c => new HostedClientInfo(c.Name, c.GuildId, c.Sessions.Values.Count(static s => s.IsConnected))).ToArray();
+    }
+
+    /// <summary>
+    /// The cache's current contents and answer counts for every server it keeps, for tests, diagnostics and raw-mode
+    /// development. A host that doesn't cache guild data returns an empty list. Each read snapshots the stores and
+    /// decodes their area blobs, so it is not meant for frequent polling. Safe to read while logins and events run.
+    /// Counters live for the host process and the guild's entry is removed with its client/store.
+    /// </summary>
+    public IReadOnlyList<HostedGuildCacheInfo> GuildCaches
+    {
+        get
+        {
+            List<HostedGuildCacheInfo> caches = new(_guildStores.Count);
+            foreach ((ulong guildId, HostedGuildStore store) in _guildStores)
+            {
+                GuildSnapshot snapshot = store.Snapshot();
+                CacheCounters counters = CacheCountersFor(guildId);
+                int members = 0;
+                foreach (MemberBlock block in snapshot.Members) members += block.Count;
+                caches.Add(new HostedGuildCacheInfo
+                {
+                    GuildId = guildId,
+                    StorePresent = true,
+                    Unavailable = snapshot.Unavailable,
+                    MembersComplete = snapshot.MembersComplete,
+                    MemberCount = members,
+                    Channels = AreaRowCount(snapshot.Channels),
+                    Threads = AreaRowCount(snapshot.Threads),
+                    Roles = AreaRowCount(snapshot.Roles),
+                    Emojis = AreaRowCount(snapshot.Emojis),
+                    Stickers = AreaRowCount(snapshot.Stickers),
+                    ScheduledEvents = AreaRowCount(snapshot.ScheduledEvents),
+                    SoundboardSounds = AreaRowCount(snapshot.SoundboardSounds),
+                    StageInstances = AreaRowCount(snapshot.StageInstances),
+                    Generation = snapshot.Generation,
+                    LoginStoreHits = Interlocked.Read(ref counters.LoginStoreHits),
+                    LoginRestBuilds = Interlocked.Read(ref counters.LoginRestBuilds),
+                    Op8Requests = Interlocked.Read(ref counters.Op8Requests),
+                    Op8StoreAnswers = Interlocked.Read(ref counters.Op8StoreAnswers),
+                    Op8Forwarded = Interlocked.Read(ref counters.Op8Forwarded),
+                    MemberReadAttempts = Interlocked.Read(ref counters.MemberReadAttempts),
+                    MemberReadFailures = Interlocked.Read(ref counters.MemberReadFailures),
+                    EventsApplied = Interlocked.Read(ref counters.EventsApplied),
+                    LastMemberReadUtc = TimeFromUnixMs(Volatile.Read(ref counters.LastMemberReadUnixMs)),
+                    LastEventUtc = TimeFromUnixMs(Volatile.Read(ref counters.LastEventUnixMs)),
+                });
+            }
+            return caches;
+        }
+    }
+
+    private CacheCounters CacheCountersFor(ulong guildId) => _cacheCounters.GetOrAdd(guildId, static _ => new CacheCounters());
+
+    private static int AreaRowCount(byte[]? blob) =>
+        blob is not null && ColumnarJson.TryDecode(blob, out ColumnTable? table) ? table.RowCount : 0;
+
+    private static DateTimeOffset? TimeFromUnixMs(long value) =>
+        value == 0 ? null : DateTimeOffset.FromUnixTimeMilliseconds(value);
+
+    private sealed class CacheCounters
+    {
+        public long LoginStoreHits;
+        public long LoginRestBuilds;
+        public long Op8Requests;
+        public long Op8StoreAnswers;
+        public long Op8Forwarded;
+        public long MemberReadAttempts;
+        public long MemberReadFailures;
+        public long EventsApplied;
+        public long LastMemberReadUnixMs;
+        public long LastEventUnixMs;
     }
 
     /// <summary>
@@ -1745,16 +1858,33 @@ public sealed class ServerHosting : IAsyncDisposable
         if (client is not null) RememberForClients(guildId, name, data);
         // The event's bytes as received: each session copies them once, into the payload it sends and keeps
         ReadOnlySpan<byte> bytes = JsonMarshal.GetRawUtf8Value(data);
-        if (client is not null)
+        // A server's GUILD_CREATE (after the bot's shard logs in again) lists voice states, the bot's own with its
+        // voice session ID among them: that is the bot's voice credential, which the client gets only while it
+        // holds the voice connection
+        byte[]? withoutBotVoice = client is not null && name == "GUILD_CREATE" && !_clientVoice.ContainsKey(guildId)
+            ? WithoutBotVoiceState(data) : null;
+        // Store application and a starting session's queueing are one step: a login building the store holds this
+        // lock, so no event can slip between the store and the events held for that login.
+        if (Options.CacheGuildData && hasClient)
         {
-            // A server's GUILD_CREATE (after the bot's shard logs in again) lists voice states, the bot's own with its
-            // voice session ID among them: that is the bot's voice credential, which the client gets only while it
-            // holds the voice connection
-            byte[]? withoutBotVoice = name == "GUILD_CREATE" && !_clientVoice.ContainsKey(guildId) ? WithoutBotVoiceState(data) : null;
-            ReadOnlySpan<byte> forClient = withoutBotVoice is not null ? withoutBotVoice.AsSpan() : bytes;
-            foreach (HostSession session in client.Sessions.Values) session.Dispatch(name, forClient);
+            lock (StoreLock(guildId))
+            {
+                TrackStoreEvent(guildId, name, data);
+                if (client is not null) DispatchToSessions(client, name, bytes, withoutBotVoice);
+            }
+        }
+        else if (client is not null)
+        {
+            DispatchToSessions(client, name, bytes, withoutBotVoice);
         }
         scope?.Enqueue(name, bytes);
+    }
+
+    /// <summary>Sends an event's bytes (or the version without the bot's voice state) to every session of a client.</summary>
+    private static void DispatchToSessions(HostedClient client, string name, ReadOnlySpan<byte> bytes, byte[]? withoutBotVoice)
+    {
+        ReadOnlySpan<byte> forClient = withoutBotVoice is not null ? withoutBotVoice.AsSpan() : bytes;
+        foreach (HostSession session in client.Sessions.Values) session.Dispatch(name, forClient);
     }
 
     /// <summary>
@@ -1880,9 +2010,9 @@ public sealed class ServerHosting : IAsyncDisposable
     /// A new session for a client that is logging in, or null if the client was removed meanwhile. It collects its
     /// server's events until <see cref="SendReadyAsync"/> starts it.
     /// </summary>
-    internal HostSession? NewSession(HostedClient client)
+    internal HostSession? NewSession(HostedClient client, int memberCodec = 0)
     {
-        HostSession session = new(client, Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant(), Options.ResumeBufferBytes, Options.MaxWaitingBytes);
+        HostSession session = new(client, Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant(), Options.ResumeBufferBytes, Options.MaxWaitingBytes, memberCodec);
         _sessions[session.Id] = session;
         client.Sessions[session.Id] = session;
         if (client.Removed) // removed while it logged in: RemoveClient may have missed this session
@@ -1981,7 +2111,30 @@ public sealed class ServerHosting : IAsyncDisposable
             json.WriteEndObject();
         });
 
-        byte[]? guildCreate = await BuildGuildCreateAsync(guildId, botId, ct).ConfigureAwait(false);
+        byte[]? guildCreate = null;
+        if (Options.CacheGuildData && _guildStores.TryGetValue(guildId, out HostedGuildStore? store))
+            guildCreate = await BuildGuildCreateFromStoreAsync(store, guildId, botId, ct).ConfigureAwait(false);
+        if (guildCreate is not null)
+            Interlocked.Increment(ref CacheCountersFor(guildId).LoginStoreHits);
+        else
+        {
+            guildCreate = await BuildGuildCreateAsync(guildId, botId, ct).ConfigureAwait(false);
+            Interlocked.Increment(ref CacheCountersFor(guildId).LoginRestBuilds);
+            if (Options.CacheGuildData && guildCreate is not null)
+            {
+                using JsonDocument built = JsonDocument.Parse(guildCreate);
+                lock (StoreLock(guildId))
+                {
+                    HostedGuildStore created = _guildStores.GetOrAdd(guildId, static id => new HostedGuildStore(id));
+                    // A GUILD_CREATE that arrived while this login was built is newer than the REST snapshot: keep it
+                    created.BuildIfEmpty(built.RootElement);
+                    // Events that arrived before the store existed wait in the session's starting queue: apply them now
+                    ReplayStartingEvents(session, guildId);
+                    if (!_byGuild.ContainsKey(guildId))
+                        _guildStores.TryRemove(new KeyValuePair<ulong, HostedGuildStore>(guildId, created));
+                }
+            }
+        }
         if (guildCreate is not null)
         {
             using JsonDocument doc = JsonDocument.Parse(guildCreate);
@@ -2015,7 +2168,13 @@ public sealed class ServerHosting : IAsyncDisposable
             {
                 json.WritePropertyName("member_count");
                 count.WriteTo(json);
-                json.WriteBoolean("large", count.TryGetInt32(out int n) && n > 250);
+                // Only the bot's member is in this build: the roster is complete only when that read succeeded and the
+                // bot is the server's only member
+                json.WriteBoolean("large", m is null || !count.TryGetInt32(out int n) || n != 1);
+            }
+            else
+            {
+                json.WriteBoolean("large", true); // the size is unknown, so the client must ask for the roster
             }
             json.WriteBoolean("unavailable", false);
             if (m is not null && m.RootElement.TryGetProperty("joined_at", out JsonElement joined)) { json.WritePropertyName("joined_at"); joined.WriteTo(json); }
@@ -2051,6 +2210,7 @@ public sealed class ServerHosting : IAsyncDisposable
         if (session.Client.Removed) return;
         ulong guildId = session.Client.GuildId;
         string id = guildId.ToString(CultureInfo.InvariantCulture);
+        if (opcode == 8) Interlocked.Increment(ref CacheCountersFor(guildId).Op8Requests);
         string field = opcode == 31 ? "guild_ids" : "guild_id";
         if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty(field, out JsonElement target)) return;
         // The server's ID as a string, as Discord documents it, or as a number, as some libraries send it
@@ -2066,11 +2226,20 @@ public sealed class ServerHosting : IAsyncDisposable
             return;
         }
 
-        // Everything up to the first await below runs before the caller goes on, so data is read while it is valid
+        // Everything up to the first await below runs before the caller goes on, so data is read while it is valid.
+        // That includes reading the member request: its answer can await a store read, after which the caller's JSON
+        // is gone, so nothing of data may be read below that point.
         byte[] payload;
         bool droppedNonce = false;
+        bool fromStore = false;
+        string? nonce = null;
         try
         {
+            if (opcode == 8 && Options.CacheGuildData && IsWholeServerMemberRequest(data))
+            {
+                fromStore = true;
+                nonce = NonceOf(data);
+            }
             payload = HostPayload.Write(json =>
             {
                 json.WriteStartObject();
@@ -2104,6 +2273,15 @@ public sealed class ServerHosting : IAsyncDisposable
             connection?.Close((WebSocketCloseStatus)4002, "Payload too large");
             return;
         }
+
+        // A client's whole-server member request is answered from the store the host keeps, without the shard. Its
+        // answer awaits a read; no data of the request is read after this point (see above).
+        if (fromStore && await AnswerMemberRequestAsync(session, guildId, nonce).ConfigureAwait(false))
+        {
+            Interlocked.Increment(ref CacheCountersFor(guildId).Op8StoreAnswers);
+            return;
+        }
+        if (opcode == 8) Interlocked.Increment(ref CacheCountersFor(guildId).Op8Forwarded);
 
         // A client joining voice holds the bot's voice connection in its server, so it gets the bot's voice credentials
         // (VOICE_SERVER_UPDATE, the bot's VOICE_STATE_UPDATE) until it leaves; see OnDispatch. Marked before the send, so
@@ -2164,6 +2342,494 @@ public sealed class ServerHosting : IAsyncDisposable
             // client added to the server later doesn't get the bot's voice credentials it never asked for
             if (opcode == 4 && session.Client.Removed) _clientVoice.TryRemove(guildId, out _);
         }
+    }
+
+    /// <summary>
+    /// True for the member request that asks for every member of a server: the library's own load sends
+    /// <c>query: ""</c>, <c>limit: 0</c> and a nonce, and most libraries send the same. A query, named users or
+    /// presences ask for something the roster isn't: those are passed on.
+    /// </summary>
+    private static bool IsWholeServerMemberRequest(JsonElement data)
+    {
+        if (data.ValueKind != JsonValueKind.Object) return false;
+        if (data.TryGetProperty("query"u8, out JsonElement query) && query.ValueKind != JsonValueKind.Null
+            && (query.ValueKind != JsonValueKind.String || query.GetString()!.Length > 0)) return false;
+        if (data.TryGetProperty("limit"u8, out JsonElement limit) && limit.ValueKind != JsonValueKind.Null
+            && (limit.ValueKind != JsonValueKind.Number || !limit.TryGetInt32(out int count) || count != 0)) return false;
+        if (data.TryGetProperty("user_ids"u8, out JsonElement users) && users.ValueKind != JsonValueKind.Null) return false;
+        if (data.TryGetProperty("presences"u8, out JsonElement presences)
+            && presences.ValueKind is not (JsonValueKind.Null or JsonValueKind.False)) return false;
+        return true;
+    }
+
+    /// <summary>The nonce the client put on its request, which Discord (and so the host) repeats in every chunk.</summary>
+    private static string? NonceOf(JsonElement data)
+    {
+        if (!data.TryGetProperty("nonce"u8, out JsonElement nonce) || nonce.ValueKind != JsonValueKind.String) return null;
+        string? text = nonce.GetString();
+        // Discord allows 32 characters and ignores a longer nonce, so its chunks carry none either
+        return text is { Length: <= 32 } ? text : null;
+    }
+
+    /// <summary>
+    /// Answers a client's whole-server member request from the store the host keeps, as the chunks Discord would send,
+    /// and says whether it did. False passes the request on: there is no store, or no member read could be made (the bot
+    /// lacks the Server Members intent, Discord refused, or the reply wasn't a page), which is what a bot in the same
+    /// position does today.
+    /// </summary>
+    private async Task<bool> AnswerMemberRequestAsync(HostSession session, ulong guildId, string? nonce)
+    {
+        if (!_guildStores.TryGetValue(guildId, out HostedGuildStore? store)) return false;
+        if (!store.MembersComplete)
+        {
+            // A read that just failed isn't restarted for every client request: the request is passed on meanwhile
+            if (_memberReadRetry.TryGetValue(guildId, out long retryAt) && Environment.TickCount64 < retryAt) return false;
+            try
+            {
+                if (!await EnsureMembersAsync(guildId, store).ConfigureAwait(false))
+                {
+                    _memberReadRetry[guildId] = Environment.TickCount64 + MemberReadRetryMs;
+                    return false;
+                }
+                _memberReadRetry.TryRemove(guildId, out _);
+            }
+            catch (OperationCanceledException) when (_stoppingToken.IsCancellationRequested)
+            {
+                return true; // the host is stopping: nothing is sent, and nothing is passed on either
+            }
+            catch (Exception ex)
+            {
+                _memberReadRetry[guildId] = Environment.TickCount64 + MemberReadRetryMs;
+                _logger.Log(LogLevel.Warning, $"Reading the members of server {guildId} to answer {session.Client.Name} failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        // Build the answer from a snapshot and stream it: holding the store gate while serializing a large roster, or
+        // holding the whole answer before sending it, would stall the bot or memory for a slow client. Member events
+        // for this session are held by HostSession until the answer ends, so an older chunk can't follow a newer event.
+        if (!session.TryBeginMemberAnswer()) return false;
+        try
+        {
+            HostConnection? answerConnection = session.AnswerConnection;
+            if (answerConnection is null) return false;
+            if (!store.TrySnapshotMembers(out MemberBlock[] blocks, out _)) return false;
+            bool binary = session.MemberCodec == ColumnarJson.MemberCodecColumnar;
+            if (binary)
+            {
+                if (EstimateMemberAnswerBytes(blocks) + HostSession.MaxDeferredAnswerBytes > answerConnection.AnswerRoom)
+                    return false; // over the answer budget: Discord's own chunks go out on the shard instead
+
+                // One binary message per stored block, unchanged: the client decodes the block as it is
+                if (blocks.Length == 0)
+                    return session.DispatchAnswerBinary(answerConnection, guildId, 0, 1, 0, nonce, ColumnarJson.Encode(new ColumnTable()));
+                for (int index = 0; index < blocks.Length; index++)
+                {
+                    if (!session.IsAnswerConnection(answerConnection)) return false;
+                    MemberBlock block = blocks[index];
+                    if (!session.DispatchAnswerBinary(answerConnection, guildId, index, blocks.Length, block.Count, nonce, block.Payload))
+                        return false;
+                }
+                return true;
+            }
+
+            return StreamJsonMemberAnswer(session, answerConnection, guildId, blocks, nonce);
+        }
+        finally
+        {
+            session.EndMemberAnswer();
+        }
+    }
+
+    /// <summary>An upper bound of a binary answer's frame bytes, so a huge roster is passed on before any frame is queued.</summary>
+    private static long EstimateMemberAnswerBytes(MemberBlock[] blocks)
+    {
+        long stored = 0;
+        foreach (MemberBlock block in blocks) stored += block.Payload.Length;
+        // Each frame adds a 31-byte header and up to a 128-byte nonce; 256 is a safe bound.
+        return stored + blocks.Length * 256L;
+    }
+
+    /// <summary>
+    /// Validates and counts, then streams, a snapshot as JSON member chunks. The count pass builds every chunk once
+    /// and throws it away, so an answer over the budget is passed on without sending a partial answer; the stream then
+    /// decodes one block at a time and holds only one chunk's members. Member events wait behind the answer.
+    /// </summary>
+    private static bool StreamJsonMemberAnswer(HostSession session, HostConnection connection, ulong guildId, MemberBlock[] blocks, string? nonce)
+    {
+        string id = guildId.ToString(CultureInfo.InvariantCulture);
+        int total = blocks.Sum(block => block.Count);
+        int chunkCount = Math.Max(1, (total + MemberChunkMembers - 1) / MemberChunkMembers);
+
+        // Exact count/validation pass: no chunk is sent until the whole answer is known to fit.
+        long answerBytes = 0;
+        int index = 0;
+        List<byte[]> chunk = new(MemberChunkMembers);
+        foreach (MemberBlock block in blocks)
+        {
+            if (!ColumnarJson.TryDecode(block.Payload, out ColumnTable? table)) return false;
+            for (int row = 0; row < table.RowCount; row++)
+            {
+                chunk.Add(HostPayload.Write(json => ColumnarJson.WriteObject(json, table, row)));
+                if (chunk.Count < MemberChunkMembers) continue;
+                answerBytes += MemberChunkPayload(id, chunk, index, chunkCount, nonce).Length + MemberChunkFrameOverhead;
+                index++;
+                chunk.Clear();
+            }
+        }
+        if (chunk.Count > 0 || index == 0)
+            answerBytes += MemberChunkPayload(id, chunk, index, chunkCount, nonce).Length + MemberChunkFrameOverhead;
+        if (answerBytes + HostSession.MaxDeferredAnswerBytes > connection.AnswerRoom) return false;
+        if (!session.IsAnswerConnection(connection)) return false; // disconnected or replaced while counting
+
+        // Send pass: one decoded block and one chunk's members at a time.
+        index = 0;
+        chunk.Clear();
+        foreach (MemberBlock block in blocks)
+        {
+            if (!session.IsAnswerConnection(connection)) return false;
+            if (!ColumnarJson.TryDecode(block.Payload, out ColumnTable? table)) return false; // validated above
+            for (int row = 0; row < table.RowCount; row++)
+            {
+                chunk.Add(HostPayload.Write(json => ColumnarJson.WriteObject(json, table, row)));
+                if (chunk.Count < MemberChunkMembers) continue;
+                if (!session.DispatchAnswer(connection, "GUILD_MEMBERS_CHUNK", MemberChunkPayload(id, chunk, index, chunkCount, nonce)))
+                    return false;
+                index++;
+                chunk.Clear();
+            }
+        }
+        if (chunk.Count > 0 || index == 0)
+        {
+            if (!session.DispatchAnswer(connection, "GUILD_MEMBERS_CHUNK", MemberChunkPayload(id, chunk, index, chunkCount, nonce)))
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>One GUILD_MEMBERS_CHUNK data object for a list of member JSON objects.</summary>
+    private static byte[] MemberChunkPayload(string id, List<byte[]> members, int chunkIndex, int chunkCount, string? nonce)
+        => HostPayload.Write(json =>
+        {
+            json.WriteStartObject();
+            json.WriteString("guild_id", id);
+            json.WriteStartArray("members");
+            foreach (byte[] member in members) json.WriteRawValue(member);
+            json.WriteEndArray();
+            json.WriteNumber("chunk_index", chunkIndex);
+            json.WriteNumber("chunk_count", chunkCount);
+            // Discord repeats the request's nonce in every chunk; the client tells its own load's chunks apart by it
+            if (nonce is not null) json.WriteString("nonce", nonce);
+            json.WriteEndObject();
+        });
+
+    /// <summary>
+    /// One full member read per server, shared by the sessions that ask meanwhile. It runs under the host's stopping
+    /// token, so a client that disconnects can't cancel it for the others.
+    /// </summary>
+    private async Task<bool> EnsureMembersAsync(ulong guildId, HostedGuildStore store)
+    {
+        if (store.MembersComplete) return true;
+        Lazy<Task<bool>> reading = _memberReads.GetOrAdd(guildId,
+            _ => new Lazy<Task<bool>>(() => ReadMembersAsync(guildId, store), LazyThreadSafetyMode.ExecutionAndPublication));
+        try
+        {
+            return await reading.Value.ConfigureAwait(false);
+        }
+        finally
+        {
+            _memberReads.TryRemove(new KeyValuePair<ulong, Lazy<Task<bool>>>(guildId, reading));
+        }
+    }
+
+    /// <summary>
+    /// Reads every member of a server, page by page, into its store. False when Discord refuses a page or sends
+    /// something that isn't one; the blocks keep what they had and the request goes to Discord.
+    /// </summary>
+    private async Task<bool> ReadMembersAsync(ulong guildId, HostedGuildStore store)
+    {
+        if (!store.TryBeginMemberRead()) return store.MembersComplete;
+        CacheCounters counters = CacheCountersFor(guildId);
+        Interlocked.Increment(ref counters.MemberReadAttempts);
+        string id = guildId.ToString(CultureInfo.InvariantCulture);
+        string? after = null;
+        bool complete = false;
+        ulong previousPageLast = 0;
+        try
+        {
+            for (int page = 0; page < MemberMaxPages; page++)
+            {
+                string route = $"/guilds/{id}/members?limit={MemberPageSize}" + (after is null ? string.Empty : $"&after={after}");
+                RawRestResponse reply = await _backend.RestAsync(guildId, HttpMethod.Get, route, default, null, null, _stoppingToken).ConfigureAwait(false);
+                if (reply.StatusCode != 200)
+                {
+                    WarnStore(guildId, reply.StatusCode);
+                    store.FailMemberRead(); Interlocked.Increment(ref counters.MemberReadFailures);
+                    return false;
+                }
+                using JsonDocument doc = JsonDocument.Parse(reply.Body);
+                if (doc.RootElement.ValueKind != JsonValueKind.Array)
+                {
+                    WarnStore(guildId, 0);
+                    store.FailMemberRead(); Interlocked.Increment(ref counters.MemberReadFailures);
+                    return false;
+                }
+                List<(ulong Id, byte[] Member)> pageMembers = new(MemberPageSize);
+                ulong last = previousPageLast;
+                foreach (JsonElement member in doc.RootElement.EnumerateArray())
+                {
+                    if (!member.TryGetProperty("user"u8, out JsonElement user)) continue;
+                    ulong userId = JsonIds.Read(user, "id"u8);
+                    if (userId == 0) continue;
+                    if (userId <= last)
+                    {
+                        _logger.Log(LogLevel.Warning, $"Reading the members of server {guildId} stopped: a page was not sorted by user ID.");
+                        store.FailMemberRead(); Interlocked.Increment(ref counters.MemberReadFailures);
+                        return false;
+                    }
+                    pageMembers.Add((userId, JsonMarshal.GetRawUtf8Value(member).ToArray()));
+                    last = userId;
+                }
+                if (pageMembers.Count > 0 && !store.AppendMemberReadPage(pageMembers))
+                {
+                    // A GUILD_CREATE rebuilt the store: the pages are older; the read's held events are applied by Fail
+                    store.FailMemberRead(); Interlocked.Increment(ref counters.MemberReadFailures);
+                    return false;
+                }
+                previousPageLast = last;
+                // Discord's list ends at a page with fewer than the limit (an exactly full last page is followed by none)
+                if (pageMembers.Count < MemberPageSize)
+                {
+                    complete = true;
+                    break;
+                }
+                string cursor = last.ToString(CultureInfo.InvariantCulture);
+                if (last == 0 || (after is not null && cursor == after))
+                {
+                    _logger.Log(LogLevel.Warning, $"Reading the members of server {guildId} stopped: a page didn't move on from the one before.");
+                    store.FailMemberRead(); Interlocked.Increment(ref counters.MemberReadFailures);
+                    return false;
+                }
+                after = cursor;
+            }
+        }
+        catch (OperationCanceledException) when (_stoppingToken.IsCancellationRequested)
+        {
+            store.FailMemberRead(); Interlocked.Increment(ref counters.MemberReadFailures);
+            throw;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            WarnStore(guildId, 0);
+            store.FailMemberRead(); Interlocked.Increment(ref counters.MemberReadFailures);
+            return false;
+        }
+        catch
+        {
+            // Any other failure (a timeout, a socket error) leaves the store able to try again later
+            store.FailMemberRead(); Interlocked.Increment(ref counters.MemberReadFailures);
+            throw;
+        }
+        if (!complete)
+        {
+            // Every page was full: the cap, not Discord's list, ended the read. Its members are only part of the server.
+            _logger.Log(LogLevel.Warning, $"Reading the members of server {guildId} stopped: more than {MemberMaxPages * MemberPageSize} members.");
+            store.FailMemberRead(); Interlocked.Increment(ref counters.MemberReadFailures);
+            return false;
+        }
+        store.CompleteMemberReadPages();
+        Volatile.Write(ref counters.LastMemberReadUnixMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        return store.MembersComplete;
+    }
+
+    /// <summary>The lock that orders store application with a login's store build for one server.</summary>
+    private Lock StoreLock(ulong guildId) => _storeLocks[(int)(guildId % (ulong)_storeLocks.Length)];
+
+    /// <summary>
+    /// Builds the store from a raw bot's GUILD_CREATE for a served server, replaces it on a later GUILD_CREATE, and
+    /// applies every other dispatch to its area. A GUILD_DELETE that isn't unavailable drops the store.
+    /// </summary>
+    private void TrackStoreEvent(ulong guildId, string name, JsonElement data)
+    {
+        CacheCounters counters = CacheCountersFor(guildId);
+        Interlocked.Increment(ref counters.EventsApplied);
+        Volatile.Write(ref counters.LastEventUnixMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        if (name == "GUILD_DELETE")
+        {
+            if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("unavailable"u8, out JsonElement unavailable)
+                && unavailable.ValueKind == JsonValueKind.True)
+            {
+                // The server is temporarily down: keep the data, but don't serve it as a current GUILD_CREATE
+                if (_guildStores.TryGetValue(guildId, out HostedGuildStore? stale)) stale.MarkUnavailable();
+                return;
+            }
+            _guildStores.TryRemove(guildId, out _);
+            return;
+        }
+
+        if (!_byGuild.ContainsKey(guildId)) return; // a scoped server alone needs no copy
+
+        if (name == "GUILD_CREATE")
+        {
+            if (_guildStores.TryGetValue(guildId, out HostedGuildStore? existing))
+            {
+                existing.Build(data);
+                return;
+            }
+            HostedGuildStore created = new(guildId);
+            if (created.Build(data)) SetStore(guildId, created);
+            return;
+        }
+
+        if (_guildStores.TryGetValue(guildId, out HostedGuildStore? store)) store.Apply(name, data);
+    }
+
+    /// <summary>
+    /// Applies the dispatches a starting session queued before the store was built, in their order, so a later login
+    /// sees them. The caller holds the server's store lock, so OnDispatch can't add one between the build and this.
+    /// </summary>
+    private void ReplayStartingEvents(HostSession session, ulong guildId)
+    {
+        foreach ((string name, byte[] data) in session.CopyStartingEvents())
+        {
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(data);
+                TrackStoreEvent(guildId, name, document.RootElement);
+            }
+            catch (JsonException)
+            {
+                // The event was parsed once when it arrived; one that can't be read again is skipped
+            }
+        }
+    }
+
+    /// <summary>Adds a store, unless the client was removed while it was built (then its entry is dropped again).</summary>
+    private void SetStore(ulong guildId, HostedGuildStore store)
+    {
+        _guildStores[guildId] = store;
+        if (!_byGuild.ContainsKey(guildId))
+            _guildStores.TryRemove(new KeyValuePair<ulong, HostedGuildStore>(guildId, store));
+    }
+
+    /// <summary>Logs a failed member read, once per server per ten minutes: a bot without the intent would otherwise flood.</summary>
+    private void WarnStore(ulong guildId, int status)
+    {
+        long now = Environment.TickCount64;
+        if (_storeWarned.TryGetValue(guildId, out long until) && now < until) return;
+        _storeWarned[guildId] = now + StoreWarnMs;
+        _logger.Log(LogLevel.Warning, status switch
+        {
+            403 => $"Couldn't read the members of server {guildId} to answer a client: Discord refused the member read (403). The bot needs the Server Members intent. The request is passed to Discord as before.",
+            429 or 500 or 502 or 503 or 504 => $"Couldn't read the members of server {guildId} to answer a client: Discord answered {status}. The request is passed to Discord as before.",
+            _ => $"Couldn't read the members of server {guildId} to answer a client: Discord's answer wasn't a member page. The request is passed to Discord as before.",
+        });
+    }
+
+    /// <summary>
+    /// Builds a client's GUILD_CREATE from the store, without Discord REST calls. Small servers whose member list is
+    /// complete include every member; otherwise only the bot's member goes in and the client's op 8 gets the rest.
+    /// </summary>
+    private async Task<byte[]?> BuildGuildCreateFromStoreAsync(HostedGuildStore store, ulong guildId, string botId, CancellationToken ct)
+    {
+        GuildSnapshot snapshot = store.Snapshot();
+        if (snapshot.Unavailable) return null; // Discord says the server is down: let the REST build (or no guild) handle it
+        if (snapshot.Info is null || !ColumnarJson.TryDecode(snapshot.Info, out ColumnTable? info) || info.RowCount == 0)
+            return null;
+        if (!AreasReadable(snapshot)) return null;
+        long? memberCount = null;
+        if (info.TryGetInt64("member_count", 0, out long declared) && declared >= 0) memberCount = declared;
+
+        byte[]? botMember = null;
+        ulong botUserId = ulong.TryParse(botId, NumberStyles.None, CultureInfo.InvariantCulture, out ulong parsed) ? parsed : 0;
+        if (botUserId != 0 && store.TryGetMember(botUserId, out byte[] inStore))
+        {
+            botMember = inStore;
+        }
+        else
+        {
+            string id = guildId.ToString(CultureInfo.InvariantCulture);
+            RawRestResponse reply = await _backend.RestAsync(guildId, HttpMethod.Get, $"/guilds/{id}/members/{botId}", default, null, null, ct).ConfigureAwait(false);
+            if (reply.StatusCode == 200) botMember = reply.Body;
+        }
+
+        string? joinedAt = null;
+        if (botMember is not null)
+        {
+            using JsonDocument member = JsonDocument.Parse(botMember);
+            if (member.RootElement.ValueKind == JsonValueKind.Object
+                && member.RootElement.TryGetProperty("joined_at"u8, out JsonElement joined)
+                && joined.ValueKind == JsonValueKind.String)
+                joinedAt = joined.GetString();
+        }
+        bool includeAll = snapshot.MembersComplete && memberCount is long total && total <= 250;
+        List<ColumnTable>? allMembers = null;
+        if (includeAll)
+        {
+            allMembers = new List<ColumnTable>(snapshot.Members.Length);
+            foreach (MemberBlock block in snapshot.Members)
+            {
+                if (!ColumnarJson.TryDecode(block.Payload, out ColumnTable? members)) return null;
+                allMembers.Add(members);
+            }
+        }
+        // Clients read large=false as "this is every member": it is only true when every member is in the array above
+        bool large = allMembers is null;
+
+        return HostPayload.Write(json =>
+        {
+            json.WriteStartObject();
+            ColumnarJson.WriteObjectProperties(json, info, 0);
+            json.WriteBoolean("unavailable", false);
+            json.WriteBoolean("large", large);
+            if (joinedAt is not null) json.WriteString("joined_at", joinedAt);
+            WriteArea(json, "channels", snapshot.Channels);
+            WriteArea(json, "threads", snapshot.Threads);
+            WriteArea(json, "roles", snapshot.Roles);
+            WriteArea(json, "emojis", snapshot.Emojis);
+            WriteArea(json, "stickers", snapshot.Stickers);
+            WriteArea(json, "guild_scheduled_events", snapshot.ScheduledEvents);
+            WriteArea(json, "soundboard_sounds", snapshot.SoundboardSounds);
+            WriteArea(json, "stage_instances", snapshot.StageInstances);
+            json.WriteStartArray("members");
+            if (allMembers is not null)
+            {
+                foreach (ColumnTable members in allMembers) ColumnarJson.WriteRows(json, members);
+            }
+            else if (botMember is not null)
+            {
+                json.WriteRawValue(botMember, true);
+            }
+            json.WriteEndArray();
+            json.WriteStartArray("voice_states");
+            json.WriteEndArray();
+            json.WriteStartArray("presences");
+            json.WriteEndArray();
+            json.WriteEndObject();
+        });
+    }
+
+    /// <summary>True when every stored area blob can be read; a damaged one falls back to the REST build.</summary>
+    private static bool AreasReadable(GuildSnapshot snapshot)
+    {
+        byte[]?[] areas =
+        [
+            snapshot.Channels, snapshot.Threads, snapshot.Roles, snapshot.Emojis,
+            snapshot.Stickers, snapshot.ScheduledEvents, snapshot.SoundboardSounds, snapshot.StageInstances
+        ];
+        foreach (byte[]? blob in areas)
+        {
+            if (blob is not null && !ColumnarJson.TryDecode(blob, out _)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>Writes an area's rows into an array property, or an empty array when the store has none.</summary>
+    private static void WriteArea(Utf8JsonWriter json, string name, byte[]? blob)
+    {
+        json.WriteStartArray(name);
+        if (blob is not null) ColumnarJson.TryWriteArrayElements(json, blob);
+        json.WriteEndArray();
     }
 
     /// <summary>
