@@ -396,6 +396,8 @@ public sealed class HostedGuildCacheTests
 
         await HostRig.SendAsync(socket, """{"op":8,"d":{"guild_id":"10","query":"","limit":0,"nonce":"abc"}}""");
         await ReceiveDispatchAsync(socket, "GUILD_MEMBERS_CHUNK");
+        // The host counts the answer just after sending it, so the client can have it before the count changes
+        await HostRig.WaitUntil(() => Assert.Single(rig.Host.GuildCaches).Op8StoreAnswers == 1);
         cache = Assert.Single(rig.Host.GuildCaches);
         Assert.Equal(1, cache.Op8Requests);
         Assert.Equal(1, cache.Op8StoreAnswers);
@@ -425,6 +427,8 @@ public sealed class HostedGuildCacheTests
         JsonElement chunk = await ReceiveDispatchAsync(socket, "GUILD_MEMBERS_CHUNK");
         Assert.Equal(2, chunk.GetProperty("members").GetArrayLength());
 
+        // The host counts the answer just after sending it, so the client can have it before the count changes
+        await HostRig.WaitUntil(() => Assert.Single(rig.Host.GuildCaches).Op8StoreAnswers == 1);
         cache = Assert.Single(rig.Host.GuildCaches);
         Assert.True(cache.MembersComplete);
         Assert.Equal(2, cache.MemberCount);
