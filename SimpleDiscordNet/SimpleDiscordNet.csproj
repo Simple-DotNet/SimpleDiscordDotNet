@@ -7,7 +7,7 @@
         <Nullable>enable</Nullable>
 
         <AssemblyName>SimpleDiscordDotNet</AssemblyName>
-        <Version>1.13.0</Version>
+        <Version>1.13.1</Version>
 
         <IsPackable>true</IsPackable>
 
@@ -23,7 +23,7 @@
         <PackageProjectUrl>https://simpledotnet.com/projects/simple-discord-dotnet/</PackageProjectUrl>
         <RepositoryUrl>https://github.com/Simple-DotNet/SimpleDiscordDotNet</RepositoryUrl>
         <RepositoryType>git</RepositoryType>
-        <PackageReleaseNotes>v1.13.0: Adds the opt-in hosted guild cache for server hosting. A host can keep each served server's guild data, serve its client's login without Discord calls, and answer whole-server member requests as JSON or binary columnar chunks within MaxMemberAnswerBytes. Adds ServerHosting.GuildCaches and HostedGuildCacheInfo diagnostics for tests, status tools and raw-mode development, plus binary chunk resume and live verification on 7- and 2,863-member guilds. No breaking changes; CacheGuildData is off by default. Read the upgrade notes: https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Changelog-1.13.0</PackageReleaseNotes>
+        <PackageReleaseNotes>v1.13.1: Fixes server hosting. A client that is removed from the host and added again, with the same key or a new one, can edit its earlier messages again and gets the clicks on them; the host refused the edits with 403. Only the host needs the update. No breaking changes. Read the notes: https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Changelog-1.13.1</PackageReleaseNotes>
 
         <!-- AOT compatibility -->
         <IsAotCompatible>true</IsAotCompatible>

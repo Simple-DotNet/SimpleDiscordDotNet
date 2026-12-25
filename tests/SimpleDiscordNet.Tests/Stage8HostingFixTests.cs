@@ -261,7 +261,13 @@ public sealed class Stage8HostingFixTests
         using CancellationTokenSource stop = new();
         Task[] readers = [.. Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
         {
-            while (!stop.IsCancellationRequested) await ReadAsync();
+            while (!stop.IsCancellationRequested)
+            {
+                await ReadAsync();
+                // A kept list is returned without waiting, so without this the loop never gives its pool thread back: four
+                // of them hold every worker of a small machine, and other tests run into their time limits
+                await Task.Yield();
+            }
         }))];
         try
         {

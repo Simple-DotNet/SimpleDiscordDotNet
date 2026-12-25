@@ -109,6 +109,10 @@ Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTI
 
 ## Version History
 
+### v1.13.1
+
+Fixes server hosting: a client that is removed from the host and added again, with the same key or a new one, can edit its earlier messages again and gets the clicks on their buttons and menus. Before, the host refused those edits with 403. Only the host needs the update, and there are no breaking changes. See the full [Changelog 1.13.1](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Changelog-1.13.1).
+
 ### v1.13.0
 
 Adds the opt-in hosted guild cache for server hosting: store-backed logins, streamed JSON and binary member answers, bounded memory, resume replay, and diagnostic `GuildCaches` snapshots for tests and raw-mode development. There are no breaking changes; turn it on with `CacheGuildData = true` and give the bot the Server Members intent. See the full [Changelog 1.13.0](https://github.com/Simple-DotNet/SimpleDiscordDotNet/wiki/Changelog-1.13.0).

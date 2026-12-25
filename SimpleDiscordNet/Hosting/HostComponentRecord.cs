@@ -15,7 +15,8 @@ internal enum ComponentOwner
 /// passed to them. A click on a message tells which of these it is by the message's ID or by the interaction the message
 /// answered (message.interaction_metadata.id). The record is complete from a point in time on (the host's start, then
 /// moved forward by what is dropped for space or age), so a message newer than that and not in it is the bot's own; an
-/// older one is unknown.
+/// older one is unknown. What a removed client made stays in it as nobody's (see <see cref="ReleaseClient"/>), which is
+/// unknown too: it isn't the next client's, but it isn't the bot's own either.
 /// <list type="bullet">
 /// <item>Messages: the last <see cref="MaxMessages"/> per server, for <see cref="MessageWindow"/>.</item>
 /// <item>Interactions: the last <see cref="MaxInteractions"/> per server, for <see cref="InteractionWindow"/>. Discord's
@@ -45,19 +46,37 @@ internal sealed class HostComponentRecord
         _interactions = new Ids(MaxInteractions, (long)InteractionWindow.TotalMilliseconds, startedMs + StartMarginMs);
     }
 
-    public void AddMessage(ulong id, long nowMs)
+    /// <param name="released">True when the client that made the message was removed meanwhile (see <see cref="ReleaseClient"/>).</param>
+    public void AddMessage(ulong id, long nowMs, bool released = false)
     {
-        lock (_gate) _messages.Add(id, nowMs);
+        lock (_gate) _messages.Add(id, released, nowMs);
     }
 
     public void AddInteraction(ulong id, long nowMs)
     {
-        lock (_gate) _interactions.Add(id, nowMs);
+        lock (_gate) _interactions.Add(id, released: false, nowMs);
     }
 
-    public bool HasInteraction(ulong id)
+    /// <summary>Records a message that answers an interaction, for whoever the interaction is recorded for; nothing when it isn't.</summary>
+    public void AddReply(ulong answered, ulong message, long nowMs)
     {
-        lock (_gate) return _interactions.Contains(id);
+        lock (_gate)
+        {
+            if (_interactions.Find(answered) is { } released) _messages.Add(message, released, nowMs);
+        }
+    }
+
+    /// <summary>
+    /// The server's client was removed: what it made is nobody's from now on. A client added later (the same one with a
+    /// new key, say) may edit those messages, and a click on them goes by its custom_id.
+    /// </summary>
+    public void ReleaseClient()
+    {
+        lock (_gate)
+        {
+            _messages.Release();
+            _interactions.Release();
+        }
     }
 
     /// <summary>
@@ -69,19 +88,21 @@ internal sealed class HostComponentRecord
     {
         lock (_gate)
         {
-            if ((message != 0 && _messages.Contains(message)) || (answered != 0 && _interactions.Contains(answered))) return ComponentOwner.Client;
+            if (_messages.Find(message) == false || _interactions.Find(answered) == false) return ComponentOwner.Client;
             if (answered != 0) return _interactions.Covers(answered, nowMs) ? ComponentOwner.Bot : ComponentOwner.Unknown;
             if (webhook || message == 0) return ComponentOwner.Unknown;
             return _messages.Covers(message, nowMs) ? ComponentOwner.Bot : ComponentOwner.Unknown;
         }
     }
 
-    public void Prune(long nowMs)
+    /// <summary>Drops what is too old. True when nothing is left: a new record would then answer the same.</summary>
+    public bool Prune(long nowMs)
     {
         lock (_gate)
         {
             _messages.Prune(nowMs);
             _interactions.Prune(nowMs);
+            return _messages.IsEmpty && _interactions.IsEmpty;
         }
     }
 
@@ -91,22 +112,30 @@ internal sealed class HostComponentRecord
     /// <summary>IDs kept in the order added, at most a number of them and for a time, and the point the set is complete from.</summary>
     private sealed class Ids(int max, long windowMs, long completeFromMs)
     {
-        private readonly HashSet<ulong> _set = [];
+        private readonly Dictionary<ulong, bool> _released = [];
         private readonly Queue<ulong> _order = new();
         private long _completeFrom = completeFromMs;
 
-        public void Add(ulong id, long nowMs)
+        public bool IsEmpty => _released.Count == 0;
+
+        public void Add(ulong id, bool released, long nowMs)
         {
-            if (id == 0 || !_set.Add(id)) return;
+            if (id == 0 || !_released.TryAdd(id, released)) return;
             _order.Enqueue(id);
             while (_order.Count > max) Drop(_order.Dequeue());
             Prune(nowMs);
         }
 
-        public bool Contains(ulong id) => _set.Contains(id);
+        /// <summary>False for an ID of the server's client, true for one of a client removed since, null when it isn't here.</summary>
+        public bool? Find(ulong id) => _released.TryGetValue(id, out bool released) ? released : null;
 
-        /// <summary>True when the set would hold the ID if it had been added: it was made after the point the set is complete from.</summary>
-        public bool Covers(ulong id, long nowMs) => TimeOf(id) > Math.Max(_completeFrom, nowMs - windowMs);
+        public void Release()
+        {
+            foreach (ulong id in _order) _released[id] = true;
+        }
+
+        /// <summary>True for an ID that isn't here but would be if a client had made it: it was made after the point the set is complete from.</summary>
+        public bool Covers(ulong id, long nowMs) => !_released.ContainsKey(id) && TimeOf(id) > Math.Max(_completeFrom, nowMs - windowMs);
 
         public void Prune(long nowMs)
         {
@@ -116,7 +145,7 @@ internal sealed class HostComponentRecord
 
         private void Drop(ulong id)
         {
-            _set.Remove(id);
+            _released.Remove(id);
             // Anything made up to the dropped one may have been dropped too
             _completeFrom = Math.Max(_completeFrom, TimeOf(id));
         }

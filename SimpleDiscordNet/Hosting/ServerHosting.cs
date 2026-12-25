@@ -485,9 +485,10 @@ public sealed class ServerHosting : IAsyncDisposable
 
     /// <summary>
     /// Removes a client and closes its connections; its commands leave its server, and what the host kept for it there
-    /// (its interactions' tokens, the record of its messages, its hold on the bot's voice connection) is dropped, so a
-    /// client added to the server later starts with none of it. Another client may then be added to the server. False if
-    /// no client has that key.
+    /// (its interactions' tokens, its hold on the bot's voice connection) is dropped, so a client added to the server
+    /// later starts with none of it. The messages it made are no client's from then on: a client added to the server
+    /// later (the same one with a new key, say) can edit them, and gets the clicks on them unless the bot itself handles
+    /// that custom_id. Another client may then be added to the server. False if no client has that key.
     /// </summary>
     public bool RemoveClient(string clientKey)
     {
@@ -519,7 +520,8 @@ public sealed class ServerHosting : IAsyncDisposable
     {
         _backend.Commands.RemoveClient(guildId); // its commands leave the server too (marked now, sent in the background)
         _clientVoice.TryRemove(guildId, out _);
-        _components.TryRemove(guildId, out _);
+        // Kept: without it, the host would take the removed client's messages for the bot's own
+        if (_components.TryGetValue(guildId, out HostComponentRecord? record)) record.ReleaseClient();
         // Its guild data and what a read in flight would answer with; the read itself ends into the dropped object
         _guildStores.TryRemove(guildId, out _);
         _cacheCounters.TryRemove(guildId, out _);
@@ -1348,9 +1350,9 @@ public sealed class ServerHosting : IAsyncDisposable
     /// with_response=true. A click on the message then goes to the client. An edit (PATCH) or a crosspost is of a
     /// message that already exists, so it records nothing: a message the client made is recorded already, and one it
     /// didn't (the bot's own, say) stays with whoever it belongs to. So does any other POST that answers with a message
-    /// (ending a poll, say): only the routes that make one are read. Nothing is recorded for a client that was removed
-    /// while its call was under way: removing it cleared the server's record (see <see cref="ForgetServerLocked"/>), and
-    /// a message recorded after that would stay for a client added to the server next.
+    /// (ending a poll, say): only the routes that make one are read. The message of a client that was removed while its
+    /// call was under way is recorded as nobody's, as removing it did with the rest (see <see cref="ForgetServerLocked"/>),
+    /// so it isn't a client's that is added to the server next.
     /// </summary>
     private void RecordClientMessage(HostedClient client, string method, string path, byte[] reply)
     {
@@ -1376,10 +1378,10 @@ public sealed class ServerHosting : IAsyncDisposable
             else if (root.TryGetProperty("message"u8, out JsonElement starter) && starter.ValueKind == JsonValueKind.Object)
                 root = starter;
             if (!root.TryGetProperty("channel_id"u8, out _) || ReadId(root, "id"u8) is not { } message) return;
-            // Under the lock RemoveClient takes, so the record is either made before the removal (which clears it) or not at all
+            // Under the lock RemoveClient takes, so the message is either recorded before the removal (which releases it) or as released
             lock (_clientsLock)
             {
-                if (!client.Removed) Components(guildId).AddMessage(message, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                Components(guildId).AddMessage(message, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), client.Removed);
             }
         }
         catch (JsonException)
@@ -1837,6 +1839,8 @@ public sealed class ServerHosting : IAsyncDisposable
         if (GuildOf(name, data) is not { } guildId) return;
         bool hasClient = _byGuild.TryGetValue(guildId, out HostedClient? client);
         bool hasScope = _scopes.TryGetValue(guildId, out HostedServer? scope);
+        // A removed client's reply may arrive while the server has no client
+        if (!hasClient) RememberReply(guildId, name, data);
         if (!hasClient && !hasScope) return;
         if (hasClient && name == "INTERACTION_CREATE")
         {
@@ -1953,10 +1957,7 @@ public sealed class ServerHosting : IAsyncDisposable
                 if (JsonIds.Read(data, "id"u8) is var interaction and not 0) Components(guildId).AddInteraction(interaction, nowMs);
                 break;
             case "MESSAGE_CREATE" or "MESSAGE_UPDATE":
-                // A reply to a client's interaction (sent without with_response, so its ID wasn't in the REST reply)
-                if (AnsweredInteraction(data) is var answered and not 0 && _components.TryGetValue(guildId, out HostComponentRecord? record)
-                    && record.HasInteraction(answered) && ReadId(data, "id"u8) is { } message)
-                    record.AddMessage(message, nowMs);
+                RememberReply(guildId, name, data);
                 break;
             case "VOICE_STATE_UPDATE":
                 // The bot left voice (or was moved out): the client no longer holds the connection
@@ -1965,6 +1966,17 @@ public sealed class ServerHosting : IAsyncDisposable
                     _clientVoice.TryRemove(guildId, out _);
                 break;
         }
+    }
+
+    /// <summary>
+    /// Records a message that replies to a client's interaction (sent without with_response, so its ID wasn't in the REST
+    /// reply). Nothing for any other event or message.
+    /// </summary>
+    private void RememberReply(ulong guildId, string name, JsonElement data)
+    {
+        if (name is not ("MESSAGE_CREATE" or "MESSAGE_UPDATE") || !_components.TryGetValue(guildId, out HostComponentRecord? record)) return;
+        if (AnsweredInteraction(data) is var answered and not 0 && ReadId(data, "id"u8) is { } message)
+            record.AddReply(answered, message, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     }
 
     /// <summary>The interaction a message answers: interaction_metadata.id, or the older interaction.id; 0 when none.</summary>
@@ -2902,8 +2914,11 @@ public sealed class ServerHosting : IAsyncDisposable
         long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         foreach ((ulong guild, HostComponentRecord record) in _components)
         {
-            if (HasClients(guild)) record.Prune(nowMs);
-            else _components.TryRemove(guild, out _);
+            // Under the lock clients are added and their messages recorded with, so a record in use isn't dropped
+            lock (_clientsLock)
+            {
+                if (record.Prune(nowMs) && !HasClients(guild)) _components.TryRemove(guild, out _);
+            }
         }
         if (!_ownerUsers.IsEmpty)
         {
