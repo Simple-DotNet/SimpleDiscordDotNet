@@ -323,20 +323,20 @@ public class MessageQueueTests : IAsyncLifetime
             }, _ => null, _ => false, new NativeLogger(), new MessageQueueSettings { MaxLines = 100, FlushAfter = TimeSpan.FromMinutes(1) });
 
             int accepted = 0;
-            using CancellationTokenSource writersDone = new();
-            Task[] writers = Enumerable.Range(0, 4).Select(w => Task.Run(() =>
+            // On threads of their own, and each ends at its first refusal (only the stop refuses here, and for good): writers
+            // that kept going would hold every core of a small machine, and other tests would run into their time limits
+            Task[] writers = Enumerable.Range(0, 4).Select(w => Task.Factory.StartNew(() =>
             {
                 // Every line goes to a new channel, so each one creates a queue: the window the stop could miss
-                for (ulong i = 0; !writersDone.IsCancellationRequested; i++)
-                {
-                    if (queues.Enqueue(((ulong)w << 32) | i, "x", null)) Interlocked.Increment(ref accepted);
-                }
-            })).ToArray();
+                for (ulong i = 0; queues.Enqueue(((ulong)w << 32) | i, "x", null); i++)
+                    Interlocked.Increment(ref accepted);
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
 
-            await Task.Delay(5);
+            // The stop comes while the writers are busy, after a number of lines and not after a time, so a slow machine
+            // doesn't pile up more of them
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref accepted) >= 200, TimeSpan.FromSeconds(10)));
             await queues.StopAsync(TimeSpan.FromSeconds(10));
             int sentBeforeStopReturned = sent.Reader.Count;
-            await writersDone.CancelAsync();
             await Task.WhenAll(writers);
 
             Assert.Equal(Volatile.Read(ref accepted), sentBeforeStopReturned);
